@@ -104,6 +104,7 @@ Jolteon is designed for low-token, closed-loop agent workflows via **MCP**, **CL
 }
 ```
 
+- **Agent Skill included:** Drop [`SKILL.md`](SKILL.md) into your agent's skills directory for zero-shot `Jolteon-Pipe`, MCP, CLI, and `--strict` oracle workflows.
 - **4-tool MCP schema (`509` tokens total):** `eval`, `inspect`, `tx` (O(1) copy-on-write snapshot/rollback), and `export`.
 - **Constrained decoding & inspection:** `jolteon spec --gbnf` · `jolteon inspect asset.glb --probe 0.5,0.5`
 - **Zero-import WebAssembly (`479 KB`):**
@@ -190,5 +191,11 @@ python3 bench/bench_metalrr_v7.py
 # Regenerate all 6 README visuals (uses OpenMono from openmono.com)
 python3 scripts/generate_readme_assets.py
 ```
+
+---
+
+## License
+
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE) for full terms.
 
 *Visual typography in [`assets/`](assets/) is set in [OpenMono](https://openmono.com/) (SIL OFL 1.1).*
