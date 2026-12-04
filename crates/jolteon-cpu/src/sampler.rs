@@ -183,14 +183,20 @@ where
         #[repr(align(64))]
         struct AlignedAtomic(AtomicUsize);
         let next = AlignedAtomic(AtomicUsize::new(0));
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| loop {
-                    let idx = next.0.fetch_add(1, Ordering::Relaxed);
-                    if idx >= count { break; }
-                    f(idx);
-                });
+        let batch = (count / (threads * 8)).clamp(1, 16);
+        let work = || loop {
+            let start = next.0.fetch_add(batch, Ordering::Relaxed);
+            if start >= count { break; }
+            let end = (start + batch).min(count);
+            for idx in start..end {
+                f(idx);
             }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(&work);
+            }
+            work();
         });
     }
 }

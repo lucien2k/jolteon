@@ -148,9 +148,10 @@ mod imp {
             // Flatten world-space triangle vertices [p0, p1, p2] in exact `tri_idx` order for HW-BVH
             let mut verts_xyz: Vec<[f32; 3]> = Vec::with_capacity(bvh.tris.len() * 3);
             for tri in &bvh.tris {
-                verts_xyz.push([tri.p0.x, tri.p0.y, tri.p0.z]);
-                verts_xyz.push([tri.p1.x, tri.p1.y, tri.p1.z]);
-                verts_xyz.push([tri.p2.x, tri.p2.y, tri.p2.z]);
+                let (p0, p1, p2) = tri.positions(scene);
+                verts_xyz.push([p0.x, p0.y, p0.z]);
+                verts_xyz.push([p1.x, p1.y, p1.z]);
+                verts_xyz.push([p2.x, p2.y, p2.z]);
             }
             let accel = ctx
                 .device

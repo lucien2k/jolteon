@@ -32,4 +32,21 @@ fn test_dsl_pipe_session_and_cow_tx() {
     assert_eq!(&png[0..4], &[137, 80, 78, 71]);
     let sheet = sess.export_contact_sheet("4view").expect("4view sheet");
     assert_eq!(&sheet[0..4], &[137, 80, 78, 71]);
+
+    // Move 37 lazy probe-first eval + lazy pixel materialization on export
+    let mut probe_sess = Session::new();
+    let pr = probe_sess.eval_probe(script, true);
+    assert!(pr.ok, "eval_probe failed:\n{}", pr.summary);
+    assert!(!pr.rendered, "eval_probe must not allocate dense framebuffer");
+    assert!(probe_sess.last_render.is_none());
+    let insp = probe_sess.inspect(Some((0.5, 0.5)));
+    assert!(insp.contains("probe(0.500,0.500):"));
+    assert!(probe_sess.last_render.is_none(), "inspect after eval_probe must stay lazy");
+    // Forced strict failure in eval_probe rolls back atomically
+    let bad_p = probe_sess.eval_probe(r#"render(engine="fast", res=(128, 128), ev=9.0, strict=true)"#, true);
+    assert!(!bad_p.ok, "ev=9.0 should fail strict in eval_probe");
+    // Lazy materialization on export_png
+    let lazy_png = probe_sess.export_png();
+    assert_eq!(&lazy_png[0..4], &[137, 80, 78, 71]);
+    assert!(probe_sess.last_render.is_some());
 }

@@ -2,16 +2,20 @@ use crate::{srgb_to_linear, Vec4};
 use std::sync::{Arc, OnceLock};
 
 #[inline(always)]
-fn srgb_u8_to_linear(v: u8) -> f32 {
+fn srgb_u8_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    let tbl = LUT.get_or_init(|| {
+    LUT.get_or_init(|| {
         let mut a = [0.0f32; 256];
         for i in 0..256 {
             a[i] = srgb_to_linear(i as f32 * (1.0 / 255.0));
         }
         a
-    });
-    tbl[v as usize]
+    })
+}
+
+#[inline(always)]
+pub fn srgb_u8_to_linear(v: u8) -> f32 {
+    srgb_u8_lut()[v as usize]
 }
 
 /// 2D Texture stored in linear f32 RGBA or compact sRGB/linear u8 RGBA (O(1) CoW via `Arc`).
@@ -67,34 +71,44 @@ impl Texture2D {
         }
     }
 
-    #[inline(always)]
-    fn fetch(&self, x: u32, y: u32) -> Vec4 {
-        let idx = ((y * self.width + x) * 4) as usize;
+    /// Fast single-texel nearest repeat sample (1 cache line, used by Real-Time auxiliary maps).
+    #[inline]
+    pub fn sample_nearest(&self, u: f32, v: f32) -> Vec4 {
+        if self.width == 0 || self.height == 0 {
+            return Vec4::new(1.0, 1.0, 1.0, 1.0);
+        }
+        let u = u - u.floor();
+        let v = v - v.floor();
+        let x = ((u * self.width as f32) as u32).min(self.width - 1);
+        let y = ((v * self.height as f32) as u32).min(self.height - 1);
+        let i = ((y * self.width + x) * 4) as usize;
         if !self.rgba32f.is_empty() {
-            Vec4::new(
-                self.rgba32f[idx],
-                self.rgba32f[idx + 1],
-                self.rgba32f[idx + 2],
-                self.rgba32f[idx + 3],
-            )
+            let d = &self.rgba32f;
+            Vec4::new(d[i], d[i + 1], d[i + 2], d[i + 3])
+        } else if self.is_srgb {
+            let tbl = srgb_u8_lut();
+            let d = &self.rgba8;
+            Vec4::new(tbl[d[i] as usize], tbl[d[i + 1] as usize], tbl[d[i + 2] as usize], d[i + 3] as f32 * (1.0 / 255.0))
         } else {
-            let a = self.rgba8[idx + 3] as f32 * (1.0 / 255.0);
-            if self.is_srgb {
-                Vec4::new(
-                    srgb_u8_to_linear(self.rgba8[idx]),
-                    srgb_u8_to_linear(self.rgba8[idx + 1]),
-                    srgb_u8_to_linear(self.rgba8[idx + 2]),
-                    a,
-                )
-            } else {
-                const INV255: f32 = 1.0 / 255.0;
-                Vec4::new(
-                    self.rgba8[idx] as f32 * INV255,
-                    self.rgba8[idx + 1] as f32 * INV255,
-                    self.rgba8[idx + 2] as f32 * INV255,
-                    a,
-                )
-            }
+            const INV255: f32 = 1.0 / 255.0;
+            let d = &self.rgba8;
+            Vec4::new(d[i] as f32 * INV255, d[i + 1] as f32 * INV255, d[i + 2] as f32 * INV255, d[i + 3] as f32 * INV255)
+        }
+    }
+
+    /// Ultra-fast single-byte alpha lookup for `alphaMode: MASK` cutout rays.
+    #[inline(always)]
+    pub fn sample_alpha_nearest(&self, u: f32, v: f32) -> f32 {
+        if self.width == 0 || self.height == 0 { return 1.0; }
+        let u = u - u.floor();
+        let v = v - v.floor();
+        let x = ((u * self.width as f32) as u32).min(self.width - 1);
+        let y = ((v * self.height as f32) as u32).min(self.height - 1);
+        let i = ((y * self.width + x) * 4 + 3) as usize;
+        if !self.rgba32f.is_empty() {
+            self.rgba32f[i]
+        } else {
+            self.rgba8[i] as f32 * (1.0 / 255.0)
         }
     }
 
@@ -104,28 +118,60 @@ impl Texture2D {
         if self.width == 0 || self.height == 0 {
             return Vec4::new(1.0, 1.0, 1.0, 1.0);
         }
-        let u = u.rem_euclid(1.0);
-        let v = v.rem_euclid(1.0);
-        let fx = u * self.width as f32 - 0.5;
-        let fy = v * self.height as f32 - 0.5;
-        let x0 = (fx.floor() as i32).rem_euclid(self.width as i32) as u32;
-        let y0 = (fy.floor() as i32).rem_euclid(self.height as i32) as u32;
-        let x1 = (x0 + 1) % self.width;
-        let y1 = (y0 + 1) % self.height;
-        let tx = fx - fx.floor();
-        let ty = fy - fy.floor();
+        let u = u - u.floor();
+        let v = v - v.floor();
+        let w = self.width;
+        let h = self.height;
+        let fx = u * w as f32 - 0.5;
+        let fy = v * h as f32 - 0.5;
+        let flx = fx.floor();
+        let fly = fy.floor();
+        let ix0 = flx as i32;
+        let iy0 = fly as i32;
+        let x0 = if ix0 < 0 { w - 1 } else if (ix0 as u32) >= w { 0 } else { ix0 as u32 };
+        let y0 = if iy0 < 0 { h - 1 } else if (iy0 as u32) >= h { 0 } else { iy0 as u32 };
+        let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
+        let y1 = if y0 + 1 < h { y0 + 1 } else { 0 };
+        let tx = fx - flx;
+        let ty = fy - fly;
 
-        let c00 = self.fetch(x0, y0);
-        let c10 = self.fetch(x1, y0);
-        let c01 = self.fetch(x0, y1);
-        let c11 = self.fetch(x1, y1);
+        let i00 = ((y0 * w + x0) * 4) as usize;
+        let i10 = ((y0 * w + x1) * 4) as usize;
+        let i01 = ((y1 * w + x0) * 4) as usize;
+        let i11 = ((y1 * w + x1) * 4) as usize;
 
-        let lerp4 = |a: Vec4, b: Vec4, t: f32| Vec4::new(
-            a.x + (b.x - a.x) * t,
-            a.y + (b.y - a.y) * t,
-            a.z + (b.z - a.z) * t,
-            a.w + (b.w - a.w) * t,
-        );
-        lerp4(lerp4(c00, c10, tx), lerp4(c01, c11, tx), ty)
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+
+        if !self.rgba32f.is_empty() {
+            let d = &self.rgba32f;
+            Vec4::new(
+                d[i00] * w00 + d[i10] * w10 + d[i01] * w01 + d[i11] * w11,
+                d[i00 + 1] * w00 + d[i10 + 1] * w10 + d[i01 + 1] * w01 + d[i11 + 1] * w11,
+                d[i00 + 2] * w00 + d[i10 + 2] * w10 + d[i01 + 2] * w01 + d[i11 + 2] * w11,
+                d[i00 + 3] * w00 + d[i10 + 3] * w10 + d[i01 + 3] * w01 + d[i11 + 3] * w11,
+            )
+        } else if self.is_srgb {
+            const INV255: f32 = 1.0 / 255.0;
+            let tbl = srgb_u8_lut();
+            let d = &self.rgba8;
+            Vec4::new(
+                tbl[d[i00] as usize] * w00 + tbl[d[i10] as usize] * w10 + tbl[d[i01] as usize] * w01 + tbl[d[i11] as usize] * w11,
+                tbl[d[i00 + 1] as usize] * w00 + tbl[d[i10 + 1] as usize] * w10 + tbl[d[i01 + 1] as usize] * w01 + tbl[d[i11 + 1] as usize] * w11,
+                tbl[d[i00 + 2] as usize] * w00 + tbl[d[i10 + 2] as usize] * w10 + tbl[d[i01 + 2] as usize] * w01 + tbl[d[i11 + 2] as usize] * w11,
+                (d[i00 + 3] as f32 * w00 + d[i10 + 3] as f32 * w10 + d[i01 + 3] as f32 * w01 + d[i11 + 3] as f32 * w11) * INV255,
+            )
+        } else {
+            const INV255: f32 = 1.0 / 255.0;
+            let d = &self.rgba8;
+            Vec4::new(
+                (d[i00] as f32 * w00 + d[i10] as f32 * w10 + d[i01] as f32 * w01 + d[i11] as f32 * w11) * INV255,
+                (d[i00 + 1] as f32 * w00 + d[i10 + 1] as f32 * w10 + d[i01 + 1] as f32 * w01 + d[i11 + 1] as f32 * w11) * INV255,
+                (d[i00 + 2] as f32 * w00 + d[i10 + 2] as f32 * w10 + d[i01 + 2] as f32 * w01 + d[i11 + 2] as f32 * w11) * INV255,
+                (d[i00 + 3] as f32 * w00 + d[i10 + 3] as f32 * w10 + d[i01 + 3] as f32 * w01 + d[i11 + 3] as f32 * w11) * INV255,
+            )
+        }
     }
 }

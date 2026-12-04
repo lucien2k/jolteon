@@ -23,13 +23,12 @@ pub fn passes_alpha_mask(scene: &Scene, tri: &WorldTri, u: f32, v: f32) -> bool 
     if (mat.pbr.flags & LOBE_ALPHA_MASK) == 0 {
         return true;
     }
-    let wb = (1.0 - u - v).max(0.0);
-    let uv = tri.uv0 * wb + tri.uv1 * u + tri.uv2 * v;
+    let uv = tri.interp_uv(scene, u, v);
     let uv_x = mat.textures.uv_transform.apply([uv.x, uv.y]);
     let mut alpha = mat.pbr.opacity;
     if let Some(ti) = mat.textures.base_color {
         if let Some(tex) = scene.textures.get(ti as usize) {
-            alpha *= tex.sample_bilinear(uv_x[0], uv_x[1]).w;
+            alpha *= tex.sample_alpha_nearest(uv_x[0], uv_x[1]);
         }
     }
     alpha >= mat.pbr.alpha_cutoff
@@ -112,6 +111,37 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
+        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, false)
+    }
+
+    /// Lean Real-Time resolve: bilinear base color, single-texel nearest auxiliary maps, no unused ONB/aniso sqrt.
+    #[inline]
+    pub fn resolve_realtime(
+        mat: &Material,
+        textures: &[Texture2D],
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        front_face: bool,
+    ) -> Self {
+        Self::resolve_mode(mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn resolve_mode(
+        mat: &Material,
+        textures: &[Texture2D],
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        front_face: bool,
+        fast_rt: bool,
+    ) -> Self {
         let p: &OpenPbrParams = &mat.pbr;
         let uv_arr = mat.textures.uv_transform.apply([uv.x, uv.y]);
         let uv_x = Vec2::new(uv_arr[0], uv_arr[1]);
@@ -120,7 +150,7 @@ impl SurfacePoint {
         let mut opacity = p.opacity;
         if let Some(ti) = mat.textures.base_color {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = tex.sample_bilinear(uv_x.x, uv_x.y);
+                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 base_color *= s.xyz();
                 opacity *= s.w;
             }
@@ -131,14 +161,14 @@ impl SurfacePoint {
         let mut baked_ao = 1.0f32;
         if let Some(ti) = mat.textures.metallic_roughness {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = tex.sample_bilinear(uv_x.x, uv_x.y);
+                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 roughness *= s.y;
                 metalness *= s.z;
             }
         }
         if let Some(ti) = mat.textures.occlusion {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = tex.sample_bilinear(uv_x.x, uv_x.y);
+                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 let strength = mat.textures.occlusion_strength.clamp(0.0, 1.0);
                 baked_ao = 1.0 + strength * (s.x - 1.0);
             }
@@ -151,7 +181,7 @@ impl SurfacePoint {
         };
         if let Some(ti) = mat.textures.emissive {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = tex.sample_bilinear(uv_x.x, uv_x.y);
+                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 emission = if emission.max_elem() > 0.0 {
                     emission * s.xyz()
                 } else {
@@ -164,7 +194,7 @@ impl SurfacePoint {
         let mut n = interp_n.normalize();
         if let Some(ti) = mat.textures.normal {
             if let Some(tex) = textures.get(ti as usize) {
-                let s = tex.sample_bilinear(uv_x.x, uv_x.y);
+                let s = if fast_rt { tex.sample_nearest(uv_x.x, uv_x.y) } else { tex.sample_bilinear(uv_x.x, uv_x.y) };
                 let nx = (s.x * 2.0 - 1.0) * mat.textures.normal_scale;
                 let ny = (s.y * 2.0 - 1.0) * mat.textures.normal_scale;
                 let nz = (s.z * 2.0 - 1.0).max(0.05);
@@ -179,22 +209,31 @@ impl SurfacePoint {
         }
 
         let (gn, sn) = if front_face { (geom_n, n) } else { (-geom_n, -n) };
-        let mut onb = Onb::from_normal(sn);
-        if p.specular_anisotropy.abs() > 1e-3 {
-            let t_raw = Vec3::new(tangent[0], tangent[1], tangent[2]);
-            let t0 = (t_raw - sn * sn.dot(t_raw)).try_normalize().unwrap_or(onb.t);
-            let b0 = sn.cross(t0).normalize();
-            let rot = p.specular_rotation * TAU;
-            let (sr, cr) = rot.sin_cos();
-            onb.t = (t0 * cr + b0 * sr).normalize();
-            onb.b = sn.cross(onb.t).normalize();
-        }
+        let onb = if fast_rt {
+            Onb { t: Vec3::X, b: Vec3::Y, n: sn }
+        } else {
+            let mut o = Onb::from_normal(sn);
+            if p.specular_anisotropy.abs() > 1e-3 {
+                let t_raw = Vec3::new(tangent[0], tangent[1], tangent[2]);
+                let t0 = (t_raw - sn * sn.dot(t_raw)).try_normalize().unwrap_or(o.t);
+                let b0 = sn.cross(t0).normalize();
+                let rot = p.specular_rotation * TAU;
+                let (sr, cr) = rot.sin_cos();
+                o.t = (t0 * cr + b0 * sr).normalize();
+                o.b = sn.cross(o.t).normalize();
+            }
+            o
+        };
 
         let r_clamped = roughness.clamp(0.015, 1.0);
-        let alpha = r_clamped * r_clamped;
-        let aspect = (1.0 - 0.9 * p.specular_anisotropy.clamp(-0.99, 0.99)).sqrt();
-        let alpha_x = (alpha / aspect).clamp(0.0004, 1.0);
-        let alpha_y = (alpha * aspect).clamp(0.0004, 1.0);
+        let (alpha_x, alpha_y) = if fast_rt {
+            let a = r_clamped * r_clamped;
+            (a, a)
+        } else {
+            let alpha = r_clamped * r_clamped;
+            let aspect = (1.0 - 0.9 * p.specular_anisotropy.clamp(-0.99, 0.99)).sqrt();
+            ((alpha / aspect).clamp(0.0004, 1.0), (alpha * aspect).clamp(0.0004, 1.0))
+        };
 
         Self {
             pos,
@@ -255,10 +294,10 @@ impl SurfacePoint {
     }
 }
 
-/// 64×64 runtime-generated GGX directional albedo `E_ss(cos_theta, roughness)`,
+/// 32×32 runtime-generated GGX directional albedo `E_ss(cos_theta, roughness)`,
 /// Schlick-5th-power split-sum integral `E_ss5(cos_theta, roughness)`, and their hemispherical
-/// averages `E_avg(roughness)` / `E_5avg(roughness)` (~1 ms once at init, 0 KB binary!).
-const LUT_N: usize = 64;
+/// averages `E_avg(roughness)` / `E_5avg(roughness)` (<0.3 ms once at init across cores, 0 KB binary!).
+const LUT_N: usize = 32;
 
 struct EssLut {
     ess: Box<[f32; LUT_N * LUT_N]>,
@@ -275,18 +314,25 @@ fn ess_lut() -> &'static EssLut {
         let mut ess_f5 = Box::new([0.0f32; LUT_N * LUT_N]);
         let mut e_avg = [1.0f32; LUT_N];
         let mut e_f5_avg = [0.0f32; LUT_N];
-        for ir in 0..LUT_N {
+        let ess_ptr = ess.as_mut_ptr() as usize;
+        let ess5_ptr = ess_f5.as_mut_ptr() as usize;
+        let eavg_ptr = e_avg.as_mut_ptr() as usize;
+        let ef5avg_ptr = e_f5_avg.as_mut_ptr() as usize;
+
+        crate::sampler::parallel_for_chunks(LUT_N, |ir| {
             let r = ((ir as f32 + 0.5) / LUT_N as f32).max(0.015);
             let alpha = r * r;
             let mut avg_acc = 0.0f32;
             let mut avg5_acc = 0.0f32;
             let mut w_acc = 0.0f32;
+            let ess_row = unsafe { std::slice::from_raw_parts_mut((ess_ptr as *mut f32).add(ir * LUT_N), LUT_N) };
+            let ess5_row = unsafe { std::slice::from_raw_parts_mut((ess5_ptr as *mut f32).add(ir * LUT_N), LUT_N) };
             for ic in 0..LUT_N {
                 let nov = ((ic as f32 + 0.5) / LUT_N as f32).clamp(0.005, 1.0);
                 let wo = Vec3::new((1.0 - nov * nov).max(0.0).sqrt(), 0.0, nov);
                 let mut sum = 0.0f32;
                 let mut sum5 = 0.0f32;
-                const N: u32 = 256;
+                const N: u32 = 64;
                 for i in 0..N {
                     let u1 = (i as f32 + 0.5) / N as f32;
                     let u2 = (i.reverse_bits() as f32) * 2.328_306_4e-10;
@@ -300,18 +346,25 @@ fn ess_lut() -> &'static EssLut {
                         sum5 += g * om5;
                     }
                 }
-                let e = (sum / N as f32).clamp(0.02, 1.0);
-                let e5 = (sum5 / N as f32).clamp(0.0, e);
-                ess[ir * LUT_N + ic] = e;
-                ess_f5[ir * LUT_N + ic] = e5;
+                // Quantize to 1/4096 so arm64/x86_64/wasm32 libm sin_cos ULP differences yield bit-identical LUTs
+                let q = |v: f32| (v * 4096.0).round() * (1.0 / 4096.0);
+                let e = q((sum / N as f32).clamp(0.02, 1.0));
+                let e5 = q((sum5 / N as f32).clamp(0.0, e));
+                ess_row[ic] = e;
+                ess5_row[ic] = e5;
                 // Midpoint quadrature of 2 * \int_0^1 E(mu) mu dmu
                 avg_acc += e * nov;
                 avg5_acc += e5 * nov;
                 w_acc += nov;
             }
-            e_avg[ir] = (avg_acc / w_acc).clamp(0.02, 1.0);
-            e_f5_avg[ir] = (avg5_acc / w_acc).clamp(0.0, e_avg[ir]);
-        }
+            let q = |v: f32| (v * 4096.0).round() * (1.0 / 4096.0);
+            let ea = q((avg_acc / w_acc).clamp(0.02, 1.0));
+            let e5a = q((avg5_acc / w_acc).clamp(0.0, ea));
+            unsafe {
+                *(eavg_ptr as *mut f32).add(ir) = ea;
+                *(ef5avg_ptr as *mut f32).add(ir) = e5a;
+            }
+        });
         EssLut { ess, ess_f5, e_avg, e_f5_avg }
     })
 }

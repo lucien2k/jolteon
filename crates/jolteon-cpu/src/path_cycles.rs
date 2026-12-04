@@ -499,6 +499,128 @@ pub fn render_path_cycles_with_mode(
     buf
 }
 
+/// Render a horizontal scanline band `[y0..y1)` of Cycles-Lite Path Tracing directly into compact band buffers
+/// for constant-memory (`<32 MB`) 4K/8K streaming renders.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_path_cycles_band(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    env: &BakedEnv,
+    cfg: &RenderConfig,
+    y0: usize,
+    y1: usize,
+    band_beauty: &mut [Vec3],
+    band_alpha: &mut [f32],
+    band_obj_id: &mut [u32],
+    light_energy: &mut [f64],
+    env_energy: &mut f64,
+    shadow_hits: &mut u64,
+    shadow_tests: &mut u64,
+    conv_count: &mut u64,
+) {
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let band_h = y1 - y0;
+    let aspect = w as f32 / h.max(1) as f32;
+    let (cam_r, cam_u, cam_f) = scene.camera.basis();
+    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
+    let half_w = half_h * aspect;
+    let spp = cfg.spp.max(1);
+    let log2_spp = (spp.next_power_of_two().trailing_zeros()).min(12);
+    let min_adaptive_spp = (spp / 4).clamp(4, 16).min(spp);
+    let light_sampler = LightSampler::build(&scene.lights);
+    let has_transmissive = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_TRANSMISSION) != 0 && m.pbr.transmission_weight > 0.3);
+    let has_alpha_mask = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+
+    use std::sync::Mutex;
+    let b_ptr = band_beauty.as_mut_ptr() as usize;
+    let a_ptr = band_alpha.as_mut_ptr() as usize;
+    let o_ptr = band_obj_id.as_mut_ptr() as usize;
+    let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64, u64)>::new());
+
+    parallel_for_chunks(band_h, |dy| {
+        let py = y0 + dy;
+        let row_off = dy * w;
+        let b_row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(row_off), w) };
+        let a_row = unsafe { std::slice::from_raw_parts_mut((a_ptr as *mut f32).add(row_off), w) };
+        let o_row = unsafe { std::slice::from_raw_parts_mut((o_ptr as *mut u32).add(row_off), w) };
+        let mut l_e = vec![0.0f64; scene.lights.len()];
+        let mut e_e = 0.0f64;
+        let mut sh_h = 0u64;
+        let mut sh_t = 0u64;
+        let mut row_conv = 0u64;
+
+        for px in 0..w {
+            let mut sum_all = Vec3::ZERO;
+            let mut sum_even = Vec3::ZERO;
+            let mut even_cnt = 0u32;
+            let mut alpha_acc = 0.0f32;
+            let mut samples_done = 0u32;
+            let mut converged = false;
+            let mut oid = 0u32;
+
+            for s in 0..spp {
+                let mut sampler = ZSobolSampler::new(px as u32, py as u32, s, log2_spp, cfg.seed);
+                let u_pix = if spp == 1 { Vec2::new(0.5, 0.5) } else { sampler.next_2d() };
+                let u_lens = sampler.next_2d();
+                let ray = generate_camera_ray(
+                    &scene.camera, px as u32, py as u32, cfg.width, cfg.height,
+                    u_pix, u_lens, cam_r, cam_u, cam_f, half_w, half_h,
+                );
+                let (rad, alpha, primary_info) = trace_path(
+                    scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, MisMode::FullMis,
+                    &mut l_e, &mut e_e, &mut sh_h, &mut sh_t,
+                );
+                if s == 0 {
+                    if let Some((_, _, _, id, _, _)) = primary_info {
+                        oid = id;
+                    }
+                }
+                let clean_rad = if rad.is_finite() { rad.max(Vec3::ZERO) } else { Vec3::ZERO };
+                sum_all += clean_rad;
+                alpha_acc += alpha;
+                samples_done += 1;
+                if (s & 1) == 0 {
+                    sum_even += clean_rad;
+                    even_cnt += 1;
+                }
+                if cfg.adaptive_threshold > 0.0 && samples_done >= min_adaptive_spp && (samples_done & 7) == 0 && even_cnt > 0 {
+                    let mean_all = sum_all / samples_done as f32;
+                    let mean_even = sum_even / even_cnt as f32;
+                    let diff = (mean_all - mean_even).abs();
+                    let err = (diff.x + diff.y + diff.z) / (mean_all.x + mean_all.y + mean_all.z + 0.05);
+                    if err < cfg.adaptive_threshold {
+                        converged = true;
+                        break;
+                    }
+                }
+            }
+            let inv_n = 1.0 / samples_done.max(1) as f32;
+            b_row[px] = sum_all * inv_n;
+            a_row[px] = (alpha_acc * inv_n).clamp(0.0, 1.0);
+            o_row[px] = oid;
+            if converged || cfg.adaptive_threshold <= 0.0 {
+                row_conv += 1;
+            }
+        }
+        stats.lock().unwrap().push((l_e, e_e, sh_h, sh_t, row_conv));
+    });
+
+    for (le, ee, sh, st, cv) in stats.into_inner().unwrap() {
+        for (a, b) in light_energy.iter_mut().zip(le) { *a += b; }
+        *env_energy += ee;
+        *shadow_hits += sh;
+        *shadow_tests += st;
+        *conv_count += cv;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trace_path(
     scene: &Scene,
@@ -585,22 +707,12 @@ fn trace_path(
         };
 
         let tri = &bvh.tris[hit.tri_idx as usize];
-        let w_bary = (1.0 - hit.u - hit.v).max(0.0);
         let pos = ray.at(hit.t);
-        let interp_n = (tri.n0 * w_bary + tri.n1 * hit.u + tri.n2 * hit.v).normalize();
-        let uv = Vec2::new(
-            tri.uv0.x * w_bary + tri.uv1.x * hit.u + tri.uv2.x * hit.v,
-            tri.uv0.y * w_bary + tri.uv1.y * hit.u + tri.uv2.y * hit.v,
-        );
-        let tan = [
-            tri.t0[0] * w_bary + tri.t1[0] * hit.u + tri.t2[0] * hit.v,
-            tri.t0[1] * w_bary + tri.t1[1] * hit.u + tri.t2[1] * hit.v,
-            tri.t0[2] * w_bary + tri.t1[2] * hit.u + tri.t2[2] * hit.v,
-            tri.t0[3],
-        ];
-        let front = ray.dir.dot(tri.geom_normal) <= 0.0;
+        let (interp_n, uv, tan) = tri.interp_shading(scene, hit.u, hit.v);
+        let geom_n = tri.geom_normal();
+        let front = ray.dir.dot(geom_n) <= 0.0;
         let mat = &scene.materials[tri.mat_idx as usize];
-        let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal, interp_n, tan, uv, front);
+        let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
 
         // Optional Filter Glossy on secondary bounces
         if cfg.filter_glossy && bounce > 0 && min_rough_clamp > sp.roughness {
@@ -619,7 +731,7 @@ fn trace_path(
             primary_info = Some((sp.base_color, sp.shading_n, hit.t, oid, sp.roughness, bypass));
 
             // Cycles X Shadow Catcher ratio estimator on primary hit
-            if tri.is_shadow_catcher {
+            if tri.is_shadow_catcher(scene) {
                 let mut l_unocc = Vec3::ZERO;
                 let mut l_occ = Vec3::ZERO;
                 if !scene.lights.is_empty() {

@@ -48,7 +48,7 @@ struct ShadowMap {
 }
 
 impl ShadowMap {
-    fn build(bvh: &SceneBvh, light: &Light, size: usize) -> Option<Self> {
+    fn build(scene: &Scene, bvh: &SceneBvh, light: &Light, size: usize) -> Option<Self> {
         if !bvh.bounds.is_valid() { return None; }
         let center = bvh.bounds.center();
         let radius = (bvh.bounds.extent().len() * 0.52).max(0.25);
@@ -76,7 +76,8 @@ impl ShadowMap {
         let inv_zrange = 1.0 / (z_max - z_min).max(1e-4);
 
         for tri in &bvh.tris {
-            let pts = [tri.p0, tri.p1, tri.p2];
+            let (p0, p1, p2) = tri.positions(scene);
+            let pts = [p0, p1, p2];
             let mut sx = [0.0f32; 3];
             let mut sy = [0.0f32; 3];
             let mut rz = [0.0f32; 3];
@@ -193,7 +194,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     let half_w = half_h * aspect;
 
     // Pass 1: Tight-frustum Reverse-Z Shadow Map for primary key light (if any)
-    let shadow_map = scene.lights.first().and_then(|l| ShadowMap::build(bvh, l, 512));
+    let shadow_map = scene.lights.first().and_then(|l| ShadowMap::build(scene, bvh, l, 512));
 
     // Pass 2: Vertex Transform + Frustum Clip + 64×64 Tile Binning
     let tiles_x = (w + TILE_SIZE - 1) / TILE_SIZE;
@@ -282,7 +283,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     };
 
     for (ti, tri) in bvh.tris.iter().enumerate() {
-        clip_and_emit_tri(tri.p0, tri.p1, tri.p2, ti as u32, &mut proj_tris, &mut bins);
+        let (p0, p1, p2) = tri.positions(scene);
+        clip_and_emit_tri(p0, p1, p2, ti as u32, &mut proj_tris, &mut bins);
     }
 
     // Pass 3: Two-Level Tiled V-Buffer Rasterization (packed u64 = rev_z_u32 << 32 | tri_idx_plus_1)
@@ -390,10 +392,10 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 let tri_idx = ((packed & 0xFFFF_FFFF) - 1) as usize;
                 let tri = &bvh.tris[tri_idx];
                 let (pos, interp_n, uv, tan, z_dist, front) = reconstruct_vbuf_hit(
-                    tri, scene.camera.pos, ray_dir, cam_f,
+                    scene, tri, scene.camera.pos, ray_dir, cam_f,
                 );
                 let mat = &scene.materials[tri.mat_idx as usize];
-                let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal, interp_n, tan, uv, front);
+                let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal(), interp_n, tan, uv, front);
                 let wo = (-ray_dir).normalize();
                 sp.clamp_view_normal(wo);
 
@@ -465,7 +467,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 let ibl_total = (diff_ibl + spec_ibl + trans_ibl + coat_ibl) * sp.baked_ao;
                 row_env += ibl_total.luminance() as f64;
 
-                if tri.is_shadow_catcher {
+                if tri.is_shadow_catcher(scene) {
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
                     let bg = env.eval_dir(ray_dir);
                     if cfg.transparent_bg {
@@ -535,42 +537,34 @@ fn primary_ray_dir(
 /// Analytic V-Buffer ray-triangle reconstruction (exact perspective-correct barycentrics & depth).
 #[inline]
 fn reconstruct_vbuf_hit(
+    scene: &Scene,
     tri: &WorldTri,
     ray_o: Vec3,
     ray_d: Vec3,
     cam_f: Vec3,
 ) -> (Vec3, Vec3, Vec2, [f32; 4], f32, bool) {
-    let e1 = tri.p1 - tri.p0;
-    let e2 = tri.p2 - tri.p0;
+    let (p0, p1, p2) = tri.positions(scene);
+    let e1 = p1 - p0;
+    let e2 = p2 - p0;
     let pvec = ray_d.cross(e2);
     let det = e1.dot(pvec);
     let inv_det = if det.abs() > 1e-12 { 1.0 / det } else { 0.0 };
-    let tvec = ray_o - tri.p0;
+    let tvec = ray_o - p0;
     let u = (tvec.dot(pvec) * inv_det).clamp(0.0, 1.0);
     let qvec = tvec.cross(e1);
     let v = (ray_d.dot(qvec) * inv_det).clamp(0.0, 1.0 - u);
     let w = (1.0 - u - v).max(0.0);
     let t = (e2.dot(qvec) * inv_det).max(1e-4);
 
-    let pos = tri.p0 * w + tri.p1 * u + tri.p2 * v;
-    let n = (tri.n0 * w + tri.n1 * u + tri.n2 * v).normalize();
-    let uv = Vec2::new(
-        tri.uv0.x * w + tri.uv1.x * u + tri.uv2.x * v,
-        tri.uv0.y * w + tri.uv1.y * u + tri.uv2.y * v,
-    );
-    let tan = [
-        tri.t0[0] * w + tri.t1[0] * u + tri.t2[0] * v,
-        tri.t0[1] * w + tri.t1[1] * u + tri.t2[1] * v,
-        tri.t0[2] * w + tri.t1[2] * u + tri.t2[2] * v,
-        tri.t0[3],
-    ];
+    let pos = p0 * w + p1 * u + p2 * v;
+    let (n, uv, tan) = tri.interp_shading(scene, u, v);
     let view_z = (pos - ray_o).dot(cam_f).max(t * 0.1);
-    let front = ray_d.dot(tri.geom_normal) <= 0.0;
+    let front = ray_d.dot(tri.geom_normal()) <= 0.0;
     (pos, n, uv, tan, view_z, front)
 }
 
 /// Evaluate analytical direct lighting (with LTC polygonal softboxes & Blender 4.5 Shadow Terminator Bias).
-fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec3 {
+pub(crate) fn eval_fast_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec3 {
     match light.kind {
         LightKind::Sun { .. } => {
             let wi = (-light.dir).normalize();

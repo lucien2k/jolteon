@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 /// 4096-entry runtime-computed `linear [0,1] -> sRGB f32` LUT (0 KB binary, eliminates 3 `powf` per pixel).
 #[inline(always)]
-fn fast_linear_to_srgb(c: f32) -> f32 {
+pub(crate) fn fast_linear_to_srgb(c: f32) -> f32 {
     static LUT: OnceLock<[f32; 4097]> = OnceLock::new();
     let tbl = LUT.get_or_init(|| {
         let mut a = [0.0f32; 4097];
@@ -81,11 +81,35 @@ impl RenderBuffers {
         }
     }
 
+    /// Lean framebuffer allocation for Real-Time mode (skips unused path-tracer `variance` & `bypass_denoise`).
+    pub fn new_realtime(width: u32, height: u32, num_lights: usize) -> Self {
+        let n = (width * height) as usize;
+        Self {
+            width,
+            height,
+            beauty: vec![Vec3::ZERO; n],
+            alpha: vec![1.0; n],
+            albedo: vec![Vec3::ONE; n],
+            normal: vec![Vec3::ZERO; n],
+            depth: vec![f32::INFINITY; n],
+            variance: Vec::new(),
+            obj_id: vec![0; n],
+            roughness: vec![1.0; n],
+            bypass_denoise: Vec::new(),
+            noise_p95: 0.0,
+            converged_pct: 100.0,
+            light_energy: vec![0.0; num_lights],
+            env_energy: 0.0,
+            shadow_hits: 0,
+            shadow_tests: 0,
+        }
+    }
+
     /// Reuse existing allocations across real-time frames with zero heap alloc/page-fault overhead.
     pub fn reset_for_realtime(&mut self, width: u32, height: u32, num_lights: usize) {
         let n = (width * height) as usize;
         if self.width != width || self.height != height || self.beauty.len() != n {
-            *self = Self::new(width, height, num_lights);
+            *self = Self::new_realtime(width, height, num_lights);
             return;
         }
         self.light_energy.resize(num_lights, 0.0);
@@ -398,6 +422,36 @@ pub fn tonemap_pbr_neutral(c: Vec3) -> Vec3 {
     (c * (scale * (1.0 - g)) + Vec3::splat(new_peak * g)).clamp(0.0, 1.0)
 }
 
+/// 257-entry runtime-built LUT for the EaryChow AgX sigmoid curve (0 KB binary, eliminates 6× powf/px!).
+#[inline(always)]
+fn agx_sigmoid_lut(x: f32) -> f32 {
+    static LUT: std::sync::OnceLock<[f32; 257]> = std::sync::OnceLock::new();
+    let tbl = LUT.get_or_init(|| {
+        const XP: f32 = 0.60606061;
+        const YP: f32 = 0.48943709;
+        const D: f32 = -1.45454545;
+        const E: f32 = 2.4;
+        let mut a = [0.0f32; 257];
+        for i in 0..=256 {
+            let t = i as f32 * (1.0 / 256.0);
+            let (ca, cb, cc) = if t < XP {
+                (-1.144175_f32, 35.355953_f32, -58.337322_f32)
+            } else {
+                (0.904968_f32, -27.964273_f32, 46.141050_f32)
+            };
+            let denom = (1.0 + ca * (t - XP) * (cb + cc * t).abs().sqrt()).abs().max(1e-6).powf(1.0 / 1.5);
+            let y = (YP + (D + E * t) / denom).clamp(0.0, 1.0);
+            // Quantize to 1/65536 so arm64/x86_64/wasm32 produce bit-identical AgX output
+            a[i] = (y.powf(2.4) * 65536.0).round() * (1.0 / 65536.0);
+        }
+        a
+    });
+    let f = x * 256.0;
+    let i0 = (f as usize).min(255);
+    let frac = f - i0 as f32;
+    tbl[i0] + (tbl[i0 + 1] - tbl[i0]) * frac
+}
+
 /// EaryChow Blender-Exact Analytical AgX (2025, 0 KB LUT) + optional Punchy / High Contrast look.
 #[inline]
 pub fn tonemap_agx(c: Vec3, look: ToneMapper) -> Vec3 {
@@ -418,19 +472,8 @@ pub fn tonemap_agx(c: Vec3, look: ToneMapper) -> Vec3 {
         M_IN[2][0] * c.x + M_IN[2][1] * c.y + M_IN[2][2] * c.z,
     ];
     let sigmoid = |val: f32| -> f32 {
-        let x = ((val.max(2e-10).log2() + 12.4739312) / 16.5).clamp(0.0, 1.0);
-        const XP: f32 = 0.60606061;
-        const YP: f32 = 0.48943709;
-        const D: f32 = -1.45454545;
-        const E: f32 = 2.4;
-        let (a, b, cc) = if x < XP {
-            (-1.144175_f32, 35.355953_f32, -58.337322_f32)
-        } else {
-            (0.904968_f32, -27.964273_f32, 46.141050_f32)
-        };
-        let denom = (1.0 + a * (x - XP) * (b + cc * x).abs().sqrt()).abs().max(1e-6).powf(1.0 / 1.5);
-        let y = (YP + (D + E * x) / denom).clamp(0.0, 1.0);
-        y.powf(2.4)
+        let x = ((val.max(2e-10).log2() + 12.4739312) * (1.0 / 16.5)).clamp(0.0, 1.0);
+        agx_sigmoid_lut(x)
     };
     let s = [sigmoid(v[0]), sigmoid(v[1]), sigmoid(v[2])];
     let mut out = Vec3::new(
