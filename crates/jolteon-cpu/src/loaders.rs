@@ -357,7 +357,7 @@ fn load_gltf_core(
     #[cfg(target_arch = "wasm32")]
     let _ = base_dir;
 
-    let mut decoded_images: Vec<Option<(u32, u32, Vec<u8>)>> = vec![None; images.len()];
+    let mut decoded_images: Vec<Option<(u32, u32, std::sync::Arc<Vec<u8>>)>> = vec![None; images.len()];
     let dec_ptr = decoded_images.as_mut_ptr() as usize;
     parallel_for_chunks(images.len(), |img_i| {
         let dec = match &img_sources[img_i] {
@@ -367,20 +367,36 @@ fn load_gltf_core(
             ImgSource::File(p) => std::fs::read(p).ok().and_then(|b| decode_image_rgba(&b).ok()),
             ImgSource::None => None,
         };
-        if let Some(d) = dec {
+        if let Some((w, h, rgba)) = dec {
             // SAFETY: each chunk `img_i` exclusively writes `decoded_images[img_i]`.
             unsafe {
-                *(dec_ptr as *mut Option<(u32, u32, Vec<u8>)>).add(img_i) = Some(d);
+                *(dec_ptr as *mut Option<(u32, u32, std::sync::Arc<Vec<u8>>)>).add(img_i) =
+                    Some((w, h, std::sync::Arc::new(rgba)));
             }
         }
     });
+    // Drop raw owned image buffers immediately now that decode is complete.
+    drop(img_sources);
 
+    // Deduplicate textures by `(src_image_idx, is_srgb)` and share `Arc<Vec<u8>>` with 0 copies!
+    let mut src_to_scene_lin: Vec<Option<u32>> = vec![None; images.len()];
+    let mut src_to_scene_srgb: Vec<Option<u32>> = vec![None; images.len()];
     let mut register_tex = |scene: &mut Scene, tex_idx: usize, is_srgb: bool| -> Option<u32> {
         let src_i = textures_j.get(tex_idx)?.get("source")?.as_usize()?;
-        let (tw, th, ref rgba) = decoded_images.get(src_i)?.as_ref()?;
-        let id = scene.add_texture(Texture2D::from_rgba8(
-            format!("{alias}_tex{tex_idx}"), *tw, *th, rgba.clone(), is_srgb,
+        let cache = if is_srgb { &mut src_to_scene_srgb } else { &mut src_to_scene_lin };
+        if let Some(existing) = cache.get(src_i).copied().flatten() {
+            if tex_idx < gltf_tex_to_scene.len() {
+                gltf_tex_to_scene[tex_idx] = Some(existing);
+            }
+            return Some(existing);
+        }
+        let (tw, th, ref rgba_arc) = decoded_images.get(src_i)?.as_ref()?;
+        let id = scene.add_texture(Texture2D::from_shared_rgba8(
+            format!("{alias}_tex{tex_idx}"), *tw, *th, std::sync::Arc::clone(rgba_arc), is_srgb,
         ));
+        if src_i < cache.len() {
+            cache[src_i] = Some(id);
+        }
         if tex_idx < gltf_tex_to_scene.len() {
             gltf_tex_to_scene[tex_idx] = Some(id);
         }
@@ -399,6 +415,7 @@ fn load_gltf_core(
         pbr.specular_roughness = 1.0;
         let mut mtex = MaterialTextures::new();
 
+        let mut has_uv_xform = false;
         if let Some(pmr) = mj.get("pbrMetallicRoughness") {
             if let Some(bcf) = pmr.get("baseColorFactor").and_then(|v| v.as_arr()) {
                 if bcf.len() >= 3 {
@@ -422,11 +439,18 @@ fn load_gltf_core(
                 }
                 if let Some(tt) = bct.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
                     mtex.uv_transform = parse_uv_transform(tt);
+                    has_uv_xform = true;
                 }
             }
             if let Some(mrt) = pmr.get("metallicRoughnessTexture") {
                 if let Some(ti) = mrt.get("index").and_then(|v| v.as_usize()) {
                     mtex.metallic_roughness = register_tex(scene, ti, false);
+                }
+                if !has_uv_xform {
+                    if let Some(tt) = mrt.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
+                        mtex.uv_transform = parse_uv_transform(tt);
+                        has_uv_xform = true;
+                    }
                 }
             }
         }
@@ -436,6 +460,11 @@ fn load_gltf_core(
             }
             if let Some(sc) = nt.get("scale").and_then(|v| v.as_f32()) {
                 mtex.normal_scale = sc;
+            }
+            if !has_uv_xform {
+                if let Some(tt) = nt.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
+                    mtex.uv_transform = parse_uv_transform(tt);
+                }
             }
         }
         if let Some(ot) = mj.get("occlusionTexture") {

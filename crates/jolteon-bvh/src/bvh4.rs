@@ -172,11 +172,15 @@ impl SceneBvh {
         let mut bvh2_nodes = Vec::with_capacity(refs.len() * 2);
         let mut leaf_prims: Vec<u32> = Vec::with_capacity(refs.len());
         let root2 = build_bvh2(&mut refs, &mut bvh2_nodes, &mut leaf_prims);
+        // Free PrimRef scratch buffer immediately before allocating BVH4 + Tri4SoA!
+        drop(refs);
 
         // Collapse BVH2 -> uncompressed 128 B BVH4 + WiVe octant permutations + Tri4SoA leaves
         let mut nodes = Vec::with_capacity(bvh2_nodes.len() / 2 + 1);
         let mut tri4s = Vec::with_capacity(leaf_prims.len() / 4 + 4);
         let root = collapse_to_bvh4(root2, &bvh2_nodes, &leaf_prims, &tris, &mut nodes, &mut tri4s);
+        drop(bvh2_nodes);
+        drop(leaf_prims);
 
         Self {
             nodes,

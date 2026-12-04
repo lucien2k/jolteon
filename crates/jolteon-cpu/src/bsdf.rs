@@ -9,10 +9,57 @@
 //! - Belcour & Barla (SIGGRAPH 2017) analytical thin-film iridescence (0 KB LUT)
 //! - Runtime white-furnace invariant checker (`FURNACE_OK`)
 
+use jolteon_bvh::{SceneBvh, SceneHit, WorldTri};
 use jolteon_ir::{
-    Material, Onb, OpenPbrParams, Texture2D, Vec2, Vec3, INV_PI, LOBE_COAT, LOBE_EMISSION,
-    LOBE_FUZZ, LOBE_METAL, LOBE_THIN_FILM, LOBE_THIN_WALLED, LOBE_TRANSMISSION, PI, TAU,
+    Material, Onb, OpenPbrParams, Ray, Scene, Texture2D, Vec2, Vec3, INV_PI, LOBE_ALPHA_MASK,
+    LOBE_COAT, LOBE_EMISSION, LOBE_FUZZ, LOBE_METAL, LOBE_THIN_FILM, LOBE_THIN_WALLED,
+    LOBE_TRANSMISSION, PI, TAU,
 };
+
+/// Returns `true` if the hit point on `tri` passes glTF `alphaMode: MASK` (or if the material is opaque).
+#[inline(always)]
+pub fn passes_alpha_mask(scene: &Scene, tri: &WorldTri, u: f32, v: f32) -> bool {
+    let mat = &scene.materials[tri.mat_idx as usize];
+    if (mat.pbr.flags & LOBE_ALPHA_MASK) == 0 {
+        return true;
+    }
+    let wb = (1.0 - u - v).max(0.0);
+    let uv = tri.uv0 * wb + tri.uv1 * u + tri.uv2 * v;
+    let uv_x = mat.textures.uv_transform.apply([uv.x, uv.y]);
+    let mut alpha = mat.pbr.opacity;
+    if let Some(ti) = mat.textures.base_color {
+        if let Some(tex) = scene.textures.get(ti as usize) {
+            alpha *= tex.sample_bilinear(uv_x[0], uv_x[1]).w;
+        }
+    }
+    alpha >= mat.pbr.alpha_cutoff
+}
+
+/// Closest-hit BVH4 intersection supporting `LOBE_ALPHA_MASK` cutout stepping (zero overhead when `!has_alpha_mask`).
+#[inline]
+pub fn intersect_closest_alpha(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    ray: &Ray,
+    has_alpha_mask: bool,
+) -> Option<SceneHit> {
+    if !has_alpha_mask {
+        return bvh.intersect_closest(ray);
+    }
+    let mut r = *ray;
+    for _ in 0..8 {
+        let hit = bvh.intersect_closest(&r)?;
+        let tri = &bvh.tris[hit.tri_idx as usize];
+        if passes_alpha_mask(scene, tri, hit.u, hit.v) {
+            return Some(hit);
+        }
+        r.t_min = hit.t + 1e-4;
+        if r.t_min >= r.t_max {
+            return None;
+        }
+    }
+    None
+}
 use std::sync::OnceLock;
 
 /// Resolved per-shading-point material state (after texture sampling & normal mapping).
@@ -208,50 +255,104 @@ impl SurfacePoint {
     }
 }
 
-/// 32×32 runtime-generated GGX directional albedo `E_ss(cos_theta, roughness)` table (<0.2 ms at init, 0 KB binary!).
+/// 64×64 runtime-generated GGX directional albedo `E_ss(cos_theta, roughness)`,
+/// Schlick-5th-power split-sum integral `E_ss5(cos_theta, roughness)`, and their hemispherical
+/// averages `E_avg(roughness)` / `E_5avg(roughness)` (~1 ms once at init, 0 KB binary!).
+const LUT_N: usize = 64;
+
 struct EssLut {
-    data: [f32; 32 * 32],
+    ess: Box<[f32; LUT_N * LUT_N]>,
+    ess_f5: Box<[f32; LUT_N * LUT_N]>,
+    e_avg: [f32; LUT_N],
+    e_f5_avg: [f32; LUT_N],
 }
 
 static ESS_LUT: OnceLock<EssLut> = OnceLock::new();
 
-pub fn ggx_ess(cos_theta: f32, roughness: f32) -> f32 {
-    let lut = ESS_LUT.get_or_init(|| {
-        let mut data = [1.0f32; 32 * 32];
-        for ir in 0..32 {
-            let r = ((ir as f32 + 0.5) / 32.0).max(0.02);
+fn ess_lut() -> &'static EssLut {
+    ESS_LUT.get_or_init(|| {
+        let mut ess = Box::new([1.0f32; LUT_N * LUT_N]);
+        let mut ess_f5 = Box::new([0.0f32; LUT_N * LUT_N]);
+        let mut e_avg = [1.0f32; LUT_N];
+        let mut e_f5_avg = [0.0f32; LUT_N];
+        for ir in 0..LUT_N {
+            let r = ((ir as f32 + 0.5) / LUT_N as f32).max(0.015);
             let alpha = r * r;
-            for ic in 0..32 {
-                let nov = ((ic as f32 + 0.5) / 32.0).clamp(0.01, 1.0);
+            let mut avg_acc = 0.0f32;
+            let mut avg5_acc = 0.0f32;
+            let mut w_acc = 0.0f32;
+            for ic in 0..LUT_N {
+                let nov = ((ic as f32 + 0.5) / LUT_N as f32).clamp(0.005, 1.0);
                 let wo = Vec3::new((1.0 - nov * nov).max(0.0).sqrt(), 0.0, nov);
-                // 64 Hammersley VNDF samples
                 let mut sum = 0.0f32;
-                const N: u32 = 64;
+                let mut sum5 = 0.0f32;
+                const N: u32 = 256;
                 for i in 0..N {
                     let u1 = (i as f32 + 0.5) / N as f32;
                     let u2 = (i.reverse_bits() as f32) * 2.328_306_4e-10;
                     let h = sample_ggx_vndf(wo, alpha, alpha, Vec2::new(u1, u2));
                     let wi = (-wo).reflect(h);
                     if wi.z > 0.0 {
-                        // With VNDF importance sampling, single-scatter weight is G2 / G1
-                        sum += ggx_g2_over_g1(wo, wi, alpha, alpha);
+                        let g = ggx_g2_over_g1(wo, wi, alpha, alpha);
+                        let om = (1.0 - wo.dot(h).clamp(0.0, 1.0)).max(0.0);
+                        let om5 = om * om * om * om * om;
+                        sum += g;
+                        sum5 += g * om5;
                     }
                 }
-                data[ir * 32 + ic] = (sum / N as f32).clamp(0.05, 1.0);
+                let e = (sum / N as f32).clamp(0.02, 1.0);
+                let e5 = (sum5 / N as f32).clamp(0.0, e);
+                ess[ir * LUT_N + ic] = e;
+                ess_f5[ir * LUT_N + ic] = e5;
+                // Midpoint quadrature of 2 * \int_0^1 E(mu) mu dmu
+                avg_acc += e * nov;
+                avg5_acc += e5 * nov;
+                w_acc += nov;
             }
+            e_avg[ir] = (avg_acc / w_acc).clamp(0.02, 1.0);
+            e_f5_avg[ir] = (avg5_acc / w_acc).clamp(0.0, e_avg[ir]);
         }
-        EssLut { data }
-    });
-    let u = cos_theta.clamp(0.0, 1.0) * 31.0;
-    let v = roughness.clamp(0.0, 1.0) * 31.0;
-    let x0 = (u as usize).min(30);
-    let y0 = (v as usize).min(30);
+        EssLut { ess, ess_f5, e_avg, e_f5_avg }
+    })
+}
+
+#[inline]
+fn sample_lut_2d(d: &[f32; LUT_N * LUT_N], cos_theta: f32, roughness: f32) -> f32 {
+    let max_idx = (LUT_N - 1) as f32;
+    let u = (cos_theta.clamp(0.0, 1.0) * LUT_N as f32 - 0.5).clamp(0.0, max_idx);
+    let v = (roughness.clamp(0.0, 1.0) * LUT_N as f32 - 0.5).clamp(0.0, max_idx);
+    let x0 = (u as usize).min(LUT_N - 2);
+    let y0 = (v as usize).min(LUT_N - 2);
     let tx = u - x0 as f32;
     let ty = v - y0 as f32;
-    let d = &lut.data;
-    let a = d[y0 * 32 + x0] * (1.0 - tx) + d[y0 * 32 + x0 + 1] * tx;
-    let b = d[(y0 + 1) * 32 + x0] * (1.0 - tx) + d[(y0 + 1) * 32 + x0 + 1] * tx;
+    let a = d[y0 * LUT_N + x0] * (1.0 - tx) + d[y0 * LUT_N + x0 + 1] * tx;
+    let b = d[(y0 + 1) * LUT_N + x0] * (1.0 - tx) + d[(y0 + 1) * LUT_N + x0 + 1] * tx;
     a * (1.0 - ty) + b * ty
+}
+
+#[inline]
+fn sample_lut_1d(d: &[f32; LUT_N], roughness: f32) -> f32 {
+    let max_idx = (LUT_N - 1) as f32;
+    let v = (roughness.clamp(0.0, 1.0) * LUT_N as f32 - 0.5).clamp(0.0, max_idx);
+    let y0 = (v as usize).min(LUT_N - 2);
+    let ty = v - y0 as f32;
+    d[y0] * (1.0 - ty) + d[y0 + 1] * ty
+}
+
+pub fn ggx_ess(cos_theta: f32, roughness: f32) -> f32 {
+    sample_lut_2d(&ess_lut().ess, cos_theta, roughness)
+}
+
+pub fn ggx_ess_f5(cos_theta: f32, roughness: f32) -> f32 {
+    sample_lut_2d(&ess_lut().ess_f5, cos_theta, roughness)
+}
+
+pub fn ggx_e_avg(roughness: f32) -> f32 {
+    sample_lut_1d(&ess_lut().e_avg, roughness)
+}
+
+pub fn ggx_e_f5_avg(roughness: f32) -> f32 {
+    sample_lut_1d(&ess_lut().e_f5_avg, roughness)
 }
 
 /// Exact dielectric Fresnel reflectance (unpolarized).
@@ -406,11 +507,18 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
     let g2 = ggx_g2(wo, wi, sp.alpha_x, sp.alpha_y);
     let denom = (4.0 * wo.z * wi.z).max(1e-6);
 
-    // Turquin (2019) / Kulla-Conty (2017) energy compensation
+    // Strictly reciprocal Kulla-Conty (2017) multiple-scattering GGX kernel
     let ess_o = ggx_ess(wo.z, sp.roughness);
-    let ms_scale = (1.0 / ess_o.max(0.15) - 1.0).min(3.5);
+    let ess_i = ggx_ess(wi.z, sp.roughness);
+    let e_avg = ggx_e_avg(sp.roughness);
+    let kc_denom = (PI * (1.0 - e_avg)).max(1e-5);
+    let f_ms_geom = if e_avg < 0.9995 {
+        ((1.0 - ess_o).max(0.0) * (1.0 - ess_i).max(0.0)) / kc_denom
+    } else {
+        0.0
+    };
 
-    // 1. Metallic conductor lobe (F82-Tint + MS-GGX + optional Thin-Film)
+    // 1. Metallic conductor lobe (F82-Tint + strictly reciprocal Kulla-Conty MS-GGX + optional Thin-Film)
     let mut f_metal = Vec3::ZERO;
     if (sp.flags & LOBE_METAL) != 0 || sp.metalness > 1e-4 {
         let mut fm = fresnel_f82_tint(vo_h, sp.base_color, sp.specular_color);
@@ -418,61 +526,114 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
             let irid = eval_thin_film_iridescence(vo_h, sp.thin_film_thickness_nm, sp.thin_film_ior, sp.base_color);
             fm = fm.lerp(irid, sp.thin_film_weight);
         }
-        let ms_metal = Vec3::ONE + sp.base_color * ms_scale;
-        f_metal = fm * ms_metal * (d_ggx * g2 / denom);
+        // Hemispherical average conductor Fresnel (exact for Schlick; matches white F0=1 -> F_avg=1)
+        let f_avg = (sp.base_color * (20.0 / 21.0) + Vec3::splat(1.0 / 21.0)).clamp(0.0, 1.0);
+        let f_ms_col = Vec3::new(
+            (f_avg.x * f_avg.x * e_avg) / (1.0 - f_avg.x * (1.0 - e_avg)).max(1e-4),
+            (f_avg.y * f_avg.y * e_avg) / (1.0 - f_avg.y * (1.0 - e_avg)).max(1e-4),
+            (f_avg.z * f_avg.z * e_avg) / (1.0 - f_avg.z * (1.0 - e_avg)).max(1e-4),
+        );
+        f_metal = fm * (d_ggx * g2 / denom) + f_ms_col * f_ms_geom;
     }
 
-    // 2. Dielectric base (glossy specular + EON diffuse)
-    let mut f_diel = Vec3::ZERO;
+    // 2. Dielectric base (glossy specular + Kulla-Conty MS + reciprocal energy-conserving EON diffuse slab)
+    let mut f_diel_spec = Vec3::ZERO;
+    let mut f_diel_diff = Vec3::ZERO;
     if sp.metalness < 0.9999 {
-        let mut f_spec = Vec3::splat(fresnel_dielectric(vo_h, 1.0, sp.ior)) * sp.specular_weight * sp.specular_color;
+        let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2);
+        let om_vh = (1.0 - vo_h).clamp(0.0, 1.0);
+        let om_vh5 = om_vh * om_vh * om_vh * om_vh * om_vh;
+        // For opaque dielectrics, Schlick matches the exact (E_ss, E_ss5) split-sum energy LUT to <0.001;
+        // for transmissive dielectrics (glass), use exact unpolarized Fresnel so R + T === 1.000 identically.
+        let f_diel_h = if sp.transmission_weight > 1e-4 {
+            fresnel_dielectric(vo_h, 1.0, sp.ior)
+        } else {
+            f0_d + (1.0 - f0_d) * om_vh5
+        };
+        let mut f_spec = Vec3::splat(f_diel_h) * sp.specular_weight * sp.specular_color;
         if (sp.flags & LOBE_THIN_FILM) != 0 && sp.thin_film_weight > 1e-4 {
-            let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2);
             let irid = eval_thin_film_iridescence(vo_h, sp.thin_film_thickness_nm, sp.thin_film_ior, Vec3::splat(f0_d));
             f_spec = f_spec.lerp(irid * sp.specular_weight, sp.thin_film_weight);
         }
-        let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2) * sp.specular_weight;
-        let ms_diel = Vec3::ONE + Vec3::splat(f0_d * ms_scale);
-        let spec_lobe = f_spec * ms_diel * (d_ggx * g2 / denom);
+        // Exact hemispherical average of Schlick Fresnel: (20/21)*F0 + (1/21)
+        let f_avg_d = (f0_d * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+        let f_ms_d = (f_avg_d * f_avg_d * e_avg) / (1.0 - f_avg_d * (1.0 - e_avg)).max(1e-4);
+        f_diel_spec = f_spec * (d_ggx * g2 / denom)
+            + sp.specular_color * (sp.specular_weight * f_ms_d * f_ms_geom);
 
         let opaque_w = 1.0 - sp.transmission_weight;
-        let diff_lobe = if opaque_w > 1e-4 {
-            // Energy-conserving Fresnel transmission into diffuse substrate
-            let fo = fresnel_dielectric(wo.z, 1.0, sp.ior) * sp.specular_weight;
-            let fi = fresnel_dielectric(wi.z, 1.0, sp.ior) * sp.specular_weight;
-            let t_sub = (1.0 - fo) * (1.0 - fi);
-            eval_eon_diffuse(sp.base_color, sp.diffuse_roughness, wi, wo) * (t_sub * opaque_w)
-        } else {
-            Vec3::ZERO
-        };
-        f_diel = spec_lobe + diff_lobe;
+        if opaque_w > 1e-4 {
+            // Exact reciprocal dielectric specular directional albedo via split-sum LUT
+            let ess5_o = ggx_ess_f5(wo.z, sp.roughness);
+            let ess5_i = ggx_ess_f5(wi.z, sp.roughness);
+            let e5_avg = ggx_e_f5_avg(sp.roughness);
+            let e_spec_o = (sp.specular_weight * (f0_d * ess_o + (1.0 - f0_d) * ess5_o + (1.0 - ess_o) * f_ms_d)).clamp(0.0, 0.995);
+            let e_spec_i = (sp.specular_weight * (f0_d * ess_i + (1.0 - f0_d) * ess5_i + (1.0 - ess_i) * f_ms_d)).clamp(0.0, 0.995);
+            let e_spec_avg = (sp.specular_weight * (f0_d * e_avg + (1.0 - f0_d) * e5_avg + (1.0 - e_avg) * f_ms_d)).clamp(0.0, 0.995);
+            let num = (1.0 - e_spec_o) * (1.0 - e_spec_i);
+            let t_sub = Vec3::new(
+                num / (1.0 - sp.base_color.x * e_spec_avg).max(1e-4),
+                num / (1.0 - sp.base_color.y * e_spec_avg).max(1e-4),
+                num / (1.0 - sp.base_color.z * e_spec_avg).max(1e-4),
+            );
+            f_diel_diff = eval_eon_diffuse(sp.base_color, sp.diffuse_roughness, wi, wo) * t_sub * opaque_w;
+        }
     }
 
-    let mut f_base = f_diel * (1.0 - sp.metalness) + f_metal * sp.metalness;
+    let mut f_spec_total = f_diel_spec * (1.0 - sp.metalness) + f_metal * sp.metalness;
+    let mut f_diff_total = f_diel_diff * (1.0 - sp.metalness);
 
-    // 3. Clearcoat layer + OpenPBR coat darkening
+    // 3. Clearcoat layer + strictly reciprocal Kulla-Conty MS + OpenPBR coat darkening
     if (sp.flags & LOBE_COAT) != 0 && sp.coat_weight > 1e-4 {
         let ca = sp.coat_roughness * sp.coat_roughness;
         let dc = ggx_d(h, ca, ca);
         let gc = ggx_g2(wo, wi, ca, ca);
-        let fc = fresnel_dielectric(vo_h, 1.0, sp.coat_ior) * sp.coat_weight;
-        let coat_lobe = Vec3::splat(fc * dc * gc / denom);
+        let f0_c = ((sp.coat_ior - 1.0) / (sp.coat_ior + 1.0)).powi(2);
+        let om_vh = (1.0 - vo_h).clamp(0.0, 1.0);
+        let om_vh5 = om_vh * om_vh * om_vh * om_vh * om_vh;
+        let fc = (f0_c + (1.0 - f0_c) * om_vh5) * sp.coat_weight;
+        let ess_co = ggx_ess(wo.z, sp.coat_roughness);
+        let ess_ci = ggx_ess(wi.z, sp.coat_roughness);
+        let ess5_co = ggx_ess_f5(wo.z, sp.coat_roughness);
+        let ess5_ci = ggx_ess_f5(wi.z, sp.coat_roughness);
+        let e_cavg = ggx_e_avg(sp.coat_roughness);
+        let e5_cavg = ggx_e_f5_avg(sp.coat_roughness);
+        let f_avg_c = (f0_c * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+        let f_ms_c = (f_avg_c * f_avg_c * e_cavg) / (1.0 - f_avg_c * (1.0 - e_cavg)).max(1e-4);
+        let kc_c = if e_cavg < 0.9995 {
+            ((1.0 - ess_co).max(0.0) * (1.0 - ess_ci).max(0.0)) / (PI * (1.0 - e_cavg)).max(1e-5)
+        } else {
+            0.0
+        };
+        let coat_lobe = Vec3::splat(fc * dc * gc / denom + sp.coat_weight * f_ms_c * kc_c);
+        let e_coat_o = (sp.coat_weight * (f0_c * ess_co + (1.0 - f0_c) * ess5_co + (1.0 - ess_co) * f_ms_c)).clamp(0.0, 0.995);
+        let e_coat_i = (sp.coat_weight * (f0_c * ess_ci + (1.0 - f0_c) * ess5_ci + (1.0 - ess_ci) * f_ms_c)).clamp(0.0, 0.995);
+        let e_coat_avg = (sp.coat_weight * (f0_c * e_cavg + (1.0 - f0_c) * e5_cavg + (1.0 - e_cavg) * f_ms_c)).clamp(0.0, 0.995);
+        // Specular substrate uses symmetric `1 - max(E_o, E_i)` (exact at mirror peak, strictly <= 1);
+        // Diffuse substrate uses exact reciprocal slab factor `(1 - E_o)(1 - E_i) / (1 - E_avg)`.
+        let coat_trans_spec = 1.0 - e_coat_o.max(e_coat_i);
+        let coat_trans_diff = (1.0 - e_coat_o) * (1.0 - e_coat_i) / (1.0 - e_coat_avg).max(1e-4);
         let coat_tint = Vec3::ONE.lerp(sp.coat_color, sp.coat_weight);
         // OpenPBR internal TIR coat darkening approximation
         let kr = 1.0 - (1.0 - fresnel_dielectric(0.5, 1.0, sp.coat_ior)) / (sp.coat_ior * sp.coat_ior);
         let dark = (1.0 - kr) / (1.0 - sp.base_color.luminance().min(0.95) * kr).max(0.1);
         let dark_mix = 1.0 + sp.coat_darkening * sp.coat_weight * (dark - 1.0);
-        f_base = f_base * coat_tint * ((1.0 - fc) * dark_mix) + coat_lobe;
+        f_spec_total = f_spec_total * coat_tint * (coat_trans_spec * dark_mix) + coat_lobe;
+        f_diff_total = f_diff_total * coat_tint * (coat_trans_diff * dark_mix);
     }
 
-    // 4. Cloth / Dust Sheen (Zeltner-style grazing Charlie/LTC lobe)
+    let mut f_base = f_spec_total + f_diff_total;
+
+    // 4. Cloth / Dust Sheen (strictly reciprocal Zeltner/OpenPBR albedo-scaled grazing Charlie lobe)
     if (sp.flags & LOBE_FUZZ) != 0 && sp.fuzz_weight > 1e-4 {
         let inv_r = 1.0 / sp.fuzz_roughness.clamp(0.05, 1.0);
         let sin2h = (1.0 - h.z * h.z).max(1e-5);
         let d_sheen = (2.0 + inv_r) * sin2h.powf(0.5 * inv_r) / TAU;
         let vis_sheen = 1.0 / (4.0 * (wo.z + wi.z - wo.z * wi.z)).max(0.05);
-        let sheen_e = (0.35 * sp.fuzz_weight * (1.0 - wo.z).powi(2)).min(0.6);
-        f_base = f_base * (1.0 - sheen_e) + sp.fuzz_color * (sp.fuzz_weight * d_sheen * vis_sheen);
+        let sheen_e_o = (0.35 * sp.fuzz_weight * (1.0 - wo.z).powi(2)).min(0.6);
+        let sheen_e_i = (0.35 * sp.fuzz_weight * (1.0 - wi.z).powi(2)).min(0.6);
+        let sheen_scale = (1.0 - sheen_e_o.max(sheen_e_i)).max(0.0);
+        f_base = f_base * sheen_scale + sp.fuzz_color * (sp.fuzz_weight * d_sheen * vis_sheen);
     }
 
     f_base
@@ -494,9 +655,8 @@ pub fn eval_bsdf_pdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> f32 {
     let wi = sp.onb.to_local(wi_w);
     if wo.z <= 1e-5 || wi.z <= 1e-5 { return 0.0; }
 
-    let (w_coat, w_spec, w_diff, _w_trans) = lobe_weights(sp, wo.z);
+    let (w_coat, w_spec, w_diff, _w_trans) = lobe_weights(sp, wo.z, true);
     let h = (wo + wi).normalize();
-    let vo_h = wo.dot(h).max(1e-5);
 
     let pdf_spec = ggx_d(h, sp.alpha_x, sp.alpha_y) * ggx_g1(wo, sp.alpha_x, sp.alpha_y) / (4.0 * wo.z).max(1e-6);
     let pdf_diff = wi.z * INV_PI;
@@ -506,22 +666,28 @@ pub fn eval_bsdf_pdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> f32 {
         let pdf_coat = ggx_d(h, ca, ca) * ggx_g1(wo, ca, ca) / (4.0 * wo.z).max(1e-6);
         pdf += w_coat * pdf_coat;
     }
-    let _ = vo_h;
     pdf.max(1e-8)
 }
 
 #[inline]
-fn lobe_weights(sp: &SurfacePoint, nov: f32) -> (f32, f32, f32, f32) {
+fn lobe_weights(sp: &SurfacePoint, nov: f32, front_face: bool) -> (f32, f32, f32, f32) {
     let f_coat = if (sp.flags & LOBE_COAT) != 0 {
         (fresnel_dielectric(nov, 1.0, sp.coat_ior) * sp.coat_weight).clamp(0.0, 0.5)
     } else {
         0.0
     };
     let rem = 1.0 - f_coat;
-    let f_diel = fresnel_dielectric(nov, 1.0, sp.ior) * sp.specular_weight;
+    let (eta_i, eta_t) = if front_face { (1.0, sp.ior) } else { (sp.ior, 1.0) };
+    let f_diel = fresnel_dielectric(nov, eta_i, eta_t) * sp.specular_weight;
     let w_metal = sp.metalness;
     let w_diel = 1.0 - w_metal;
-    let w_spec = rem * (w_metal + w_diel * f_diel);
+    // Include diffuse sampling weight for rough conductors so Kulla-Conty MS-GGX lobe has well-behaved PDF
+    let ms_diff_frac = if w_metal > 0.01 && sp.roughness > 0.25 {
+        (1.0 - ggx_ess(nov, sp.roughness)).clamp(0.0, 0.5) * w_metal
+    } else {
+        0.0
+    };
+    let w_spec = rem * ((w_metal - ms_diff_frac) + w_diel * f_diel);
     let w_trans = if (sp.flags & LOBE_TRANSMISSION) != 0 {
         rem * w_diel * (1.0 - f_diel) * sp.transmission_weight
     } else {
@@ -537,40 +703,47 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
     let wo = sp.onb.to_local(wo_w);
     if wo.z <= 1e-5 { return None; }
 
-    let (w_coat, w_spec, w_diff, w_trans) = lobe_weights(sp, wo.z);
+    let (w_coat, w_spec, w_diff, w_trans) = lobe_weights(sp, wo.z, front_face);
 
     // 1. Transmission (refraction / thin-walled glass)
     if u_lobe >= w_coat + w_spec + w_diff && w_trans > 1e-4 {
-        let eta = if front_face { 1.0 / sp.ior } else { sp.ior };
+        let (eta_i, eta_t) = if front_face { (1.0, sp.ior) } else { (sp.ior, 1.0) };
+        let eta = eta_i / eta_t;
         let h = if sp.roughness < 0.04 {
             Vec3::Z
         } else {
             sample_ggx_vndf(wo, sp.alpha_x, sp.alpha_y, u)
         };
         let cos_i = wo.dot(h).clamp(0.0, 1.0);
-        let wi_local = if sp.thin_walled {
-            // Thin-walled glass: straight-through transmission with subtle roughness perturbation
+        let f_micro = fresnel_dielectric(cos_i, eta_i, eta_t);
+        let rem = 1.0 - w_coat;
+        let w_diel = 1.0 - sp.metalness;
+        let (wi_local, g2_g1) = if sp.thin_walled {
             let pert = if sp.roughness > 0.04 { (h - Vec3::Z) * sp.roughness } else { Vec3::ZERO };
-            (-wo + pert).normalize()
+            ((-wo + pert).normalize(), 1.0f32)
         } else {
             let sin2_t = eta * eta * (1.0 - cos_i * cos_i).max(0.0);
             if sin2_t >= 1.0 {
                 // Total internal reflection
                 let r_local = (-wo).reflect(h).normalize();
+                let tir_w = (rem * w_diel * sp.transmission_weight / w_trans.max(1e-5)).min(4.0);
                 return Some(BsdfSample {
                     wi: sp.onb.to_world(r_local),
-                    weight: Vec3::ONE,
+                    weight: Vec3::splat(tir_w),
                     pdf: 1.0,
                     is_delta: true,
                     is_transmission: false,
                 });
             }
             let cos_t = (1.0 - sin2_t).sqrt();
-            (h * (eta * cos_i - cos_t) - wo * eta).normalize()
+            let refr = (h * (eta * cos_i - cos_t) - wo * eta).normalize();
+            let g = if sp.roughness < 0.04 { 1.0 } else { ggx_g2_over_g1(wo, -refr, sp.alpha_x, sp.alpha_y) };
+            (refr, g)
         };
+        let trans_num = rem * w_diel * sp.transmission_weight * (1.0 - f_micro) * g2_g1;
         return Some(BsdfSample {
             wi: sp.onb.to_world(wi_local),
-            weight: sp.transmission_color * (1.0 / w_trans.max(0.05)).min(2.0),
+            weight: sp.transmission_color * (trans_num / w_trans.max(1e-5)).min(4.0),
             pdf: w_trans,
             is_delta: sp.roughness < 0.06,
             is_transmission: true,
@@ -595,54 +768,68 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
     let pdf = eval_bsdf_pdf(sp, wo_w, wi_w);
     if pdf <= 1e-7 { return None; }
 
+    let w_raw = f * (wi_local.z / pdf);
+    if !w_raw.is_finite() { return None; }
+
     Some(BsdfSample {
         wi: wi_w,
-        weight: (f * (wi_local.z / pdf)).clamp(0.0, 20.0),
+        weight: w_raw.max(Vec3::ZERO),
         pdf,
         is_delta,
         is_transmission: false,
     })
 }
 
-/// Invariant #7 (`FURNACE_OK`): White-furnace directional albedo test on non-absorbing materials.
-/// Returns `(min_albedo, max_albedo)` across grazing-to-normal angles and roughnesses.
+/// Invariant #7 (`FURNACE_OK`): White-furnace directional albedo test on non-absorbing materials
+/// across diffuse, rough EON diffuse, glossy dielectric (specular+diffuse), smooth/rough conductors,
+/// and clearcoat from grazing (`cos_o=0.15`) to normal incidence (`cos_o=0.95`).
 pub fn white_furnace_check() -> (f32, f32) {
-    let mut min_e = f32::INFINITY;
-    let mut max_e = 0.0f32;
-    let test_cases = [
-        (0.0f32, 0.0f32, 0.25f32), // pure Lambert / EON diffuse
-        (0.0, 0.85, 0.50),         // rough EON diffuse
-        (1.0, 0.0, 0.15),          // smooth conductor (white F0=1)
-        (1.0, 0.0, 0.65),          // rough conductor (tests Turquin MS-GGX!)
-    ];
-    for &(metal, diff_r, rough) in &test_cases {
-        let mut pbr = OpenPbrParams::default();
-        pbr.base_color = [1.0, 1.0, 1.0];
-        pbr.base_metalness = metal;
-        pbr.base_diffuse_roughness = diff_r;
-        pbr.specular_roughness = rough;
-        pbr.specular_weight = if metal > 0.5 { 1.0 } else { 0.0 };
-        pbr.recompute_flags();
-        let mat = Material::from_pbr("furnace", pbr);
-        let sp = SurfacePoint::resolve(&mat, &[], Vec3::ZERO, Vec3::Z, Vec3::Z, [1.0, 0.0, 0.0, 1.0], Vec2::ZERO, true);
-        for &cos_o in &[0.25f32, 0.6, 0.95] {
-            let wo = Vec3::new((1.0 - cos_o * cos_o).sqrt(), 0.0, cos_o);
-            let mut sum = 0.0f32;
-            const N: u32 = 256;
-            for i in 0..N {
-                let u_lobe = ((i.wrapping_mul(2654435761)) >> 8) as f32 / 16_777_216.0;
-                let u1 = (i as f32 + 0.5) / N as f32;
-                let u2 = (i.reverse_bits() as f32) * 2.328_306_4e-10;
-                if let Some(s) = sample_bsdf(&sp, wo, u_lobe, Vec2::new(u1, u2), true) {
-                    sum += s.weight.luminance();
+    static CACHED: OnceLock<(f32, f32)> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let mut min_e = f32::INFINITY;
+        let mut max_e = 0.0f32;
+        // (metal, diff_r, rough, spec_w, coat_w)
+        let test_cases = [
+            (0.0f32, 0.0f32, 0.25f32, 0.0f32, 0.0f32), // pure Lambert
+            (0.0, 0.85, 0.50, 0.0, 0.0),               // rough EON diffuse
+            (0.0, 0.0, 0.20, 1.0, 0.0),                // smooth dielectric (specular + diffuse)
+            (0.0, 0.5, 0.70, 1.0, 0.0),                // rough dielectric (specular + EON diffuse)
+            (1.0, 0.0, 0.15, 1.0, 0.0),                // smooth conductor (white F0=1)
+            (1.0, 0.0, 0.75, 1.0, 0.0),                // rough conductor (Kulla-Conty MS-GGX)
+            (0.0, 0.2, 0.40, 1.0, 1.0),                // clearcoated dielectric
+        ];
+        for &(metal, diff_r, rough, spec_w, coat_w) in &test_cases {
+            let mut pbr = OpenPbrParams::default();
+            pbr.base_color = [1.0, 1.0, 1.0];
+            pbr.base_metalness = metal;
+            pbr.base_diffuse_roughness = diff_r;
+            pbr.specular_roughness = rough;
+            pbr.specular_weight = spec_w;
+            pbr.coat_weight = coat_w;
+            pbr.coat_roughness = 0.25;
+            pbr.coat_darkening = 0.0;
+            pbr.recompute_flags();
+            let mat = Material::from_pbr("furnace", pbr);
+            let sp = SurfacePoint::resolve(&mat, &[], Vec3::ZERO, Vec3::Z, Vec3::Z, [1.0, 0.0, 0.0, 1.0], Vec2::ZERO, true);
+            for &cos_o in &[0.15f32, 0.5, 0.95] {
+                let wo = Vec3::new((1.0 - cos_o * cos_o).sqrt(), 0.0, cos_o);
+                let mut sum = 0.0f32;
+                const N: u32 = 2048;
+                for i in 0..N {
+                    let mut s = crate::sampler::ZSobolSampler::new(0, 0, i, 11, 1337);
+                    let u_lobe = s.next_1d();
+                    let u = s.next_2d();
+                    if let Some(bs) = sample_bsdf(&sp, wo, u_lobe, u, true) {
+                        sum += bs.weight.luminance();
+                    }
                 }
+                let e = sum / N as f32;
+                min_e = min_e.min(e);
+                max_e = max_e.max(e);
             }
-            let e = sum / N as f32;
-            min_e = min_e.min(e);
-            max_e = max_e.max(e);
         }
-    }
-    (min_e, max_e)
+        (min_e, max_e)
+    })
 }
 
 #[cfg(test)]
@@ -651,34 +838,40 @@ mod tests {
     #[test]
     fn debug_furnace_cases() {
         let cases = [
-            (0.0f32, 0.0f32, 0.25f32),
-            (0.0, 0.85, 0.50),
-            (1.0, 0.0, 0.15),
-            (1.0, 0.0, 0.65),
+            (0.0f32, 0.0f32, 0.25f32, 0.0f32, 0.0f32),
+            (0.0, 0.85, 0.50, 0.0, 0.0),
+            (0.0, 0.0, 0.20, 1.0, 0.0),
+            (0.0, 0.5, 0.70, 1.0, 0.0),
+            (1.0, 0.0, 0.15, 1.0, 0.0),
+            (1.0, 0.0, 0.75, 1.0, 0.0),
+            (0.0, 0.2, 0.40, 1.0, 1.0),
         ];
-        for &(metal, diff_r, rough) in &cases {
+        for &(metal, diff_r, rough, spec_w, coat_w) in &cases {
             let mut pbr = OpenPbrParams::default();
             pbr.base_color = [1.0, 1.0, 1.0];
             pbr.base_metalness = metal;
             pbr.base_diffuse_roughness = diff_r;
             pbr.specular_roughness = rough;
-            pbr.specular_weight = if metal > 0.5 { 1.0 } else { 0.0 };
+            pbr.specular_weight = spec_w;
+            pbr.coat_weight = coat_w;
+            pbr.coat_roughness = 0.25;
+            pbr.coat_darkening = 0.0;
             pbr.recompute_flags();
             let mat = Material::from_pbr("furnace", pbr);
             let sp = SurfacePoint::resolve(&mat, &[], Vec3::ZERO, Vec3::Z, Vec3::Z, [1.0, 0.0, 0.0, 1.0], Vec2::ZERO, true);
-            for &cos_o in &[0.25f32, 0.6, 0.95] {
+            for &cos_o in &[0.15f32, 0.5, 0.95] {
                 let wo = Vec3::new((1.0 - cos_o * cos_o).sqrt(), 0.0, cos_o);
                 let mut sum = 0.0f32;
-                const N: u32 = 256;
+                const N: u32 = 2048;
                 for i in 0..N {
-                    let u_lobe = ((i.wrapping_mul(2654435761)) >> 8) as f32 / 16_777_216.0;
-                    let u1 = (i as f32 + 0.5) / N as f32;
-                    let u2 = (i.reverse_bits() as f32) * 2.328_306_4e-10;
-                    if let Some(s) = sample_bsdf(&sp, wo, u_lobe, Vec2::new(u1, u2), true) {
-                        sum += s.weight.luminance();
+                    let mut s = crate::sampler::ZSobolSampler::new(0, 0, i, 11, 1337);
+                    let u_lobe = s.next_1d();
+                    let u = s.next_2d();
+                    if let Some(bs) = sample_bsdf(&sp, wo, u_lobe, u, true) {
+                        sum += bs.weight.luminance();
                     }
                 }
-                eprintln!("metal={metal} diff_r={diff_r} rough={rough} cos_o={cos_o} => {:.4}", sum / N as f32);
+                eprintln!("metal={metal} diff_r={diff_r} rough={rough} spec_w={spec_w} coat_w={coat_w} cos_o={cos_o} => {:.4}", sum / N as f32);
             }
         }
     }

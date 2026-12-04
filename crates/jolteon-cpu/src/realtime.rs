@@ -11,14 +11,14 @@
 //!    reprojection, Salvi (2016) 3×3 YCoCg variance-clipped history clamping, disocclusion rejection,
 //!    and Lottes (2011) FXAA 3.11 for crisp single-frame anti-aliasing (0 KB LUTs).
 
-use crate::bsdf::{fresnel_dielectric, fresnel_f82_tint, ggx_ess, SurfacePoint};
+use crate::bsdf::{fresnel_dielectric, fresnel_f82_tint, ggx_ess, passes_alpha_mask, SurfacePoint};
 use crate::env::BakedEnv;
 use crate::postfx::RenderBuffers;
 use crate::sampler::{interleaved_gradient_noise, parallel_for_chunks};
 use jolteon_bvh::{F32x4, SceneBvh, WorldTri};
 use jolteon_ir::{
     Camera, CameraProjection, Light, LightKind, RenderConfig, Scene, Vec2, Vec3, INV_PI,
-    LOBE_DOUBLE_SIDED, PI, TAU,
+    LOBE_ALPHA_MASK, LOBE_DOUBLE_SIDED, PI, TAU,
 };
 
 const RT_TILE: usize = 64;
@@ -130,7 +130,7 @@ pub struct CascadedShadowMap {
 impl CascadedShadowMap {
     /// Build `num_cascades` (1..=4) texel-snapped concentric orthographic shadow cascades in parallel.
     /// Anchored to `cam.target` so camera yaw/pitch/orbit & TAA jitter achieve 100% cache reuse with zero swimming.
-    pub fn build(bvh: &SceneBvh, cam: &Camera, light: &Light, _aspect: f32, num_cascades: u32) -> Option<Self> {
+    pub fn build(scene: &Scene, bvh: &SceneBvh, cam: &Camera, light: &Light, _aspect: f32, num_cascades: u32) -> Option<Self> {
         if !bvh.bounds.is_valid() { return None; }
         let n = num_cascades.clamp(1, 4) as usize;
         let scene_center = bvh.bounds.center();
@@ -192,7 +192,7 @@ impl CascadedShadowMap {
         parallel_for_chunks(n, |ci| {
             // SAFETY: each chunk `ci` exclusively owns `cascades[ci]`.
             let cas = unsafe { &mut *(cas_ptr as *mut CsmCascade).add(ci) };
-            rasterize_csm_cascade(cas, bvh);
+            rasterize_csm_cascade(cas, scene, bvh);
         });
 
         Some(Self { cascades })
@@ -226,13 +226,14 @@ impl CascadedShadowMap {
     }
 }
 
-fn rasterize_csm_cascade(cas: &mut CsmCascade, bvh: &SceneBvh) {
+fn rasterize_csm_cascade(cas: &mut CsmCascade, scene: &Scene, bvh: &SceneBvh) {
     let sz = cas.size;
     let sf = sz as f32;
     let inv_2h = 0.5 / cas.half_extent;
     let inv_zr = 1.0 / (cas.z_max - cas.z_min).max(1e-4);
 
     for tri in &bvh.tris {
+        let is_masked = (scene.materials[tri.mat_idx as usize].pbr.flags & LOBE_ALPHA_MASK) != 0;
         let pts = [tri.p0, tri.p1, tri.p2];
         let mut sx = [0.0f32; 3];
         let mut sy = [0.0f32; 3];
@@ -261,6 +262,9 @@ fn rasterize_csm_cascade(cas: &mut CsmCascade, bvh: &SceneBvh) {
                 let w1 = edge_fn(sx[2], sy[2], sx[0], sy[0], fx, fy) * inv_area;
                 let w2 = 1.0 - w0 - w1;
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    if is_masked && !passes_alpha_mask(scene, tri, w1, w2) {
+                        continue;
+                    }
                     let z = w0 * rz[0] + w1 * rz[1] + w2 * rz[2];
                     let idx = row_off + px as usize;
                     if z > cas.depth[idx] { cas.depth[idx] = z; }
@@ -394,7 +398,7 @@ pub fn render_realtime_frame_into(
     });
     if history.cached_csm_key != csm_key {
         history.cached_csm = scene.lights.first().and_then(|l| {
-            CascadedShadowMap::build(bvh, &scene.camera, l, aspect, cfg.csm_cascades)
+            CascadedShadowMap::build(scene, bvh, &scene.camera, l, aspect, cfg.csm_cascades)
         });
         history.cached_csm_key = csm_key;
     }
@@ -568,6 +572,8 @@ pub fn render_realtime_frame_into(
             let area = edge_fn(pt.sx[0], pt.sy[0], pt.sx[1], pt.sy[1], pt.sx[2], pt.sy[2]);
             let inv_area = 1.0 / area;
             let tri_tag = (pt.tri_idx as u64) + 1;
+            let tri_ref = &bvh.tris[pt.tri_idx as usize];
+            let is_masked = (scene.materials[tri_ref.mat_idx as usize].pbr.flags & LOBE_ALPHA_MASK) != 0;
 
             let dw0_dx = (pt.sy[2] - pt.sy[1]) * inv_area;
             let dw1_dx = (pt.sy[0] - pt.sy[2]) * inv_area;
@@ -600,13 +606,27 @@ pub fn render_realtime_frame_into(
                     let m = w0_v.ge_mask(zero_v) & w1_v.ge_mask(zero_v) & w2_v.ge_mask(zero_v);
                     if m != 0 {
                         let rz_arr = w0_v.mul(rz0_v).add(w1_v.mul(rz1_v)).add(w2_v.mul(rz2_v)).max(zero_v).to_array();
+                        let w0_a = if is_masked { w0_v.to_array() } else { [0.0; 4] };
+                        let w1_a = if is_masked { w1_v.to_array() } else { [0.0; 4] };
+                        let w2_a = if is_masked { w2_v.to_array() } else { [0.0; 4] };
                         for lane in 0..4 {
                             if (m & (1 << lane)) != 0 {
                                 let cx = px + lane as i32;
                                 if cx <= bx1 {
                                     let packed = ((rz_arr[lane].to_bits() as u64) << 32) | tri_tag;
                                     let li = row_off + (cx - x0) as usize;
-                                    if packed > local_vz[li] { local_vz[li] = packed; }
+                                    if packed > local_vz[li] {
+                                        if is_masked {
+                                            let b0 = w0_a[lane] * pt.rev_z[0];
+                                            let b1 = w1_a[lane] * pt.rev_z[1];
+                                            let b2 = w2_a[lane] * pt.rev_z[2];
+                                            let inv_s = 1.0 / (b0 + b1 + b2).max(1e-12);
+                                            if !passes_alpha_mask(scene, tri_ref, b1 * inv_s, b2 * inv_s) {
+                                                continue;
+                                            }
+                                        }
+                                        local_vz[li] = packed;
+                                    }
                                 }
                             }
                         }

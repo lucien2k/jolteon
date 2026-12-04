@@ -134,6 +134,7 @@ mod imp {
         pub root_node: u32,
         pub num_lights: u32,
         pub has_transmissive: bool,
+        pub has_alpha_mask: bool,
     }
 
     impl GpuUploadedScene {
@@ -177,6 +178,7 @@ mod imp {
                 root_node: bvh.root,
                 num_lights: scene.lights.len() as u32,
                 has_transmissive: packed.has_transmissive,
+                has_alpha_mask: packed.has_alpha_mask,
             })
         }
     }
@@ -359,6 +361,7 @@ mod imp {
                     gpu_scene.root_node,
                     gpu_scene.num_lights,
                     gpu_scene.has_transmissive,
+                    gpu_scene.has_alpha_mask,
                     0,
                     (0.0, 0.0),
                     None,
@@ -527,7 +530,7 @@ mod imp {
                         };
                         let fp = build_frame_params(
                             &scene.camera, &rt_cfg, gpu_scene.root_node, gpu_scene.num_lights,
-                            gpu_scene.has_transmissive, f, jit, Some(&scene.camera), 0.0, true,
+                            gpu_scene.has_transmissive, gpu_scene.has_alpha_mask, f, jit, Some(&scene.camera), 0.0, true,
                         );
                         sess.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
                         sess.np_buf.as_mut_slice::<GpuNeuralParams>(1)[0] = GpuNeuralParams {
@@ -641,6 +644,7 @@ mod imp {
                         gpu_scene.root_node,
                         gpu_scene.num_lights,
                         gpu_scene.has_transmissive,
+                        gpu_scene.has_alpha_mask,
                         f,
                         jit,
                         Some(&scene.camera),
@@ -760,6 +764,7 @@ mod imp {
             gpu_scene.root_node,
             gpu_scene.num_lights,
             gpu_scene.has_transmissive,
+            gpu_scene.has_alpha_mask,
             session.frame_idx,
             jit,
             session.prev_cam.as_ref(),
@@ -936,15 +941,13 @@ mod tests {
         p_gold.specular_roughness = 0.22;
         scene.materials.push(Material::from_pbr("gold", p_gold));
 
-        let m_cyc = scene.meshes.len();
-        scene.meshes.push(make_studio_cyclorama("cyc", 16.0));
+        let m_cyc = scene.add_mesh(make_studio_cyclorama("cyc", 16.0));
         let mut cyc = SceneObject::new(1, "cyc", m_cyc);
         cyc.material_override = Some(mat_cyc);
         cyc.is_hero = false;
         scene.objects.push(cyc);
 
-        let m_sph = scene.meshes.len();
-        scene.meshes.push(make_sphere("hero_sphere", 0.6, 24, 16));
+        let m_sph = scene.add_mesh(make_sphere("hero_sphere", 0.6, 24, 16));
         let mut sph = SceneObject::new(2, "hero_sphere", m_sph);
         sph.material_override = Some(mat_gold);
         scene.objects.push(sph);
@@ -962,7 +965,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Bvh4Node>(), 128);
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuTriShade>(), 128);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 128);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 144);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
         assert_eq!(std::mem::size_of::<upload::GpuLight>(), 80);
         assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 192);
@@ -982,20 +985,48 @@ mod tests {
         assert_eq!(packed.materials.len(), scene.materials.len());
         assert!(!packed.env_pixels.is_empty());
 
-        // If running with Metal GPU access, exercise both Real-Time and Path Tracing shaders end-to-end!
-        // In zero-GPU sandboxes or non-macOS CI, GpuContext::new() returns Err gracefully.
-        if let Ok(ctx) = GpuContext::new() {
-            let mut cfg = RenderConfig::default();
-            cfg.width = 128;
-            cfg.height = 128;
-            cfg.engine = RenderEngineKind::Realtime;
-            let rt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("Metal RT render");
-            assert!(rt_out.audit.strict_pass, "Metal RT strict failed: {:?}", rt_out.audit.failures);
+        // If JOLTEON_REQUIRE_GPU=1 is set (host GPU gate), Metal MUST be available (never silently skip!).
+        let require_gpu = std::env::var("JOLTEON_REQUIRE_GPU")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let ctx = match GpuContext::new() {
+            Ok(c) => c,
+            Err(e) => {
+                if require_gpu {
+                    panic!("JOLTEON_REQUIRE_GPU=1 set, but Metal GpuContext::new() failed: {e}");
+                }
+                return;
+            }
+        };
 
-            cfg.engine = RenderEngineKind::Path;
-            cfg.spp = 8;
-            let pt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("Metal PT render");
-            assert!(pt_out.audit.strict_pass, "Metal PT strict failed: {:?}", pt_out.audit.failures);
+        let mut cfg = RenderConfig::default();
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.engine = RenderEngineKind::Realtime;
+        let rt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("Metal RT render");
+        assert!(rt_out.audit.strict_pass, "Metal RT strict failed: {:?}", rt_out.audit.failures);
+
+        cfg.engine = RenderEngineKind::Path;
+        cfg.spp = 16;
+        let pt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("Metal PT render");
+        assert!(pt_out.audit.strict_pass, "Metal PT strict failed: {:?}", pt_out.audit.failures);
+
+        // CPU <-> Metal GPU pixel parity measurement (mean sRGB L1)
+        let cpu_pt = jolteon_cpu::render_scene(&scene, &cfg);
+        let mut l1_sum = 0.0f64;
+        let px_n = (cfg.width * cfg.height) as usize;
+        for i in 0..px_n {
+            for c in 0..3 {
+                let a = pt_out.rgba8[i * 4 + c] as f64 / 255.0;
+                let b = cpu_pt.rgba8[i * 4 + c] as f64 / 255.0;
+                l1_sum += (a - b).abs();
+            }
         }
+        let mean_l1 = l1_sum / (px_n * 3) as f64;
+        eprintln!("CPU <-> Metal PT parity (128x128, 16spp): mean_L1={mean_l1:.4}");
+        assert!(
+            mean_l1 < 0.12,
+            "CPU vs Metal PT diverged severely: mean_L1={mean_l1:.4}"
+        );
     }
 }

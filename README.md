@@ -56,7 +56,7 @@ crates/
 
 ## Solo & Composed Usage (`forma` / `hullyeah` / `jolteon`)
 
-### 1. Solo Declarative Studio & Real-Time Renders (`Jolteon-Pipe`)
+### 1. Solo Declarative Studio, Real-Time & `.hdr` HDRI Renders (`Jolteon-Pipe`)
 ```bash
 # Real-Time Mode (Snow/Schuiten 3-CSM + SIMD V-Buffer + GTAO/SpecAO + Halton TAA + CAS)
 jolteon eval examples/studio_showcase_realtime.jolt --out out/rt_1024.png
@@ -65,6 +65,9 @@ jolteon render part.glb --mode realtime --res 1280x720 --csm 3 --rt-scale 0.75 -
 # Studio Hybrid (EEVEE-Lite) & Offline Path Tracing (Cycles-Lite)
 jolteon eval examples/studio_showcase.jolt --out out/fast_1024.png
 jolteon eval examples/studio_showcase_pt.jolt --out out/pt_512.png --exr out/pt_512.exr
+
+# Zero-dep Radiance .hdr (RGBE) HDRI lighting + azimuth rotation & exposure
+jolteon render asset.glb --env studio.hdr --env-rot 45 --env-ev 0.0 --mode pt --spp 32 --out out/hdri.png
 ```
 
 ### 2. Composed with `forma` & `hullyeah` (Files or Unix Pipes)
@@ -107,7 +110,7 @@ jolteon render dynamic.blend --eval-blender --mode fast --out out.png
 Tier 1 (`jolteon`, `jolteon-mcp`, `jolteon-wasm`) stays **0 external crates** and links only `libSystem` (`912 KB` native / `446 KB` WASM).
 
 For macOS / Apple Silicon workstations, opt in to **Tier 2 Native Apple Metal 3 Compute** (`--features gpu`) — **still 0 external Rust crates** (`1.0 MB` binary, linking only macOS `Metal.framework`, `Foundation.framework`, and `libobjc`):
-- **Metal 3 Hardware BVH:** `MTLPrimitiveAccelerationStructure` + `metal::raytracing::intersector<triangle_data>` with `accept_any_intersection(true)` shadow/AO rays (activates hardware RT cores on M3/M4 too).
+- **Metal 3 Hardware BVH:** `MTLPrimitiveAccelerationStructure` + `metal::raytracing::intersector<triangle_data>` with `accept_any_intersection(true)` shadow/AO rays and multi-layer `alphaMode: MASK` foliage/cutout traversal (activates hardware RT cores on M3/M4 too).
 - **Embedded `MetalSR` v6 (`552 B` weights):** Wronski 2×2 structure tensor + `12→16→4` `half4` MLP + Jimenez 5-tap Catmull-Rom + Hasinoff 2-band Wiener temporal merge + Livingstone Y/CoCg clamp + Temporal Edge Lock (`--rt-scale 0.5..0.67`).
 - **Embedded `MetalRR` v6 (`1,416 B` KPCN + `65,536`-slot `SHaRC`):** Split diffuse/specular demodulation, 3-scale Livingstone Y/CoCg KPCN diffuse denoiser, Durand/Belcour specular bilateral filter, and GPU-native AgX + CAS.
 

@@ -122,7 +122,9 @@ Render options:
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|standard  Tone mapper (default: agx)
   --denoise atrous|fast|off  Zero-ML À-Trous denoiser (default: atrous)
-  --env studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky
+  --env PRESET|path.hdr    studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or Radiance .hdr
+  --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
+  --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
   --ev FLOAT               Exposure EV offset (default: 0.0)
   --az DEG --el DEG        Camera orbit azimuth / elevation (default: 32, 22)
   --fill FLOAT             Hero framing fill factor (default: 0.72)
@@ -150,6 +152,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut sheet_kind: Option<String> = None;
     let mut stdin_fmt = "glb".to_string();
     let mut env_name = "studio_soft".to_string();
+    let mut env_rot = 0.0f32;
+    let mut env_ev = 0.0f32;
     let mut az = 32.0f32;
     let mut el = 22.0f32;
     let mut fill = 0.72f32;
@@ -200,6 +204,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 };
             }
             "--env" if i + 1 < args.len() => { i += 1; env_name = args[i].clone(); }
+            "--env-rot" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_rot = v; } }
+            "--env-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_ev = v; } }
             "--ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.exposure_ev = v; } }
             "--az" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { az = v; user_framed = true; } }
             "--el" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { el = v; user_framed = true; } }
@@ -255,7 +261,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
         }
     }
 
-    // Configure studio lighting & environment for solo CLI renders
+    // Configure studio lighting & environment for solo CLI renders (presets or Radiance .hdr)
     session.scene.env.preset = match env_name.as_str() {
         "studio_3point" => EnvPreset::Studio3Point,
         "product_dark_rim" => EnvPreset::ProductDarkRim,
@@ -266,8 +272,22 @@ fn cmd_render(args: &[String]) -> ExitCode {
             sun_elevation_deg: 38.0, sun_azimuth_deg: 40.0,
             air_density: 1.0, dust_density: 1.0, ozone_density: 1.0, altitude_m: 0.0,
         },
+        other if other.to_ascii_lowercase().ends_with(".hdr") || other.to_ascii_lowercase().ends_with(".pic") => {
+            match std::fs::read(other).and_then(|b| {
+                jolteon_cpu::env::load_radiance_hdr(other, &b)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }) {
+                Ok(tex) => EnvPreset::Hdri(tex),
+                Err(e) => {
+                    eprintln!("ERR [hdr]: '{other}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         _ => EnvPreset::StudioSoft,
     };
+    session.scene.env.rotation_deg = env_rot;
+    session.scene.env.exposure_ev = env_ev;
 
     let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;

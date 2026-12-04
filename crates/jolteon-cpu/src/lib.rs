@@ -46,14 +46,24 @@ pub fn render_scene_with_history(
     cfg: &RenderConfig,
     history: &mut realtime::TemporalHistory,
 ) -> RenderOutput {
+    let bvh = SceneBvh::build(scene, cfg.include_collision_hulls, cfg.lod_level);
+    let baked_env = env::BakedEnv::build(&scene.env);
+    render_scene_with_cache(scene, &bvh, &baked_env, cfg, history)
+}
+
+/// Render entry point reusing a pre-built `SceneBvh` and `BakedEnv` (0 ms BVH/IBL rebuild across iterative turns).
+pub fn render_scene_with_cache(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    baked_env: &env::BakedEnv,
+    cfg: &RenderConfig,
+    history: &mut realtime::TemporalHistory,
+) -> RenderOutput {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
 
-    let bvh = SceneBvh::build(scene, cfg.include_collision_hulls, cfg.lod_level);
-    let baked_env = env::BakedEnv::build(&scene.env);
-
     let mut buffers = match cfg.engine {
-        RenderEngineKind::Fast => fast_eevee::render_fast_eevee(scene, &bvh, &baked_env, cfg),
+        RenderEngineKind::Fast => fast_eevee::render_fast_eevee(scene, bvh, baked_env, cfg),
         RenderEngineKind::Realtime => {
             let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
             let rw = ((((cfg.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
@@ -69,12 +79,12 @@ pub fn render_scene_with_history(
                 .unwrap_or_else(|| postfx::RenderBuffers::new(rw, rh, scene.lights.len()));
             for _ in 0..frames {
                 realtime::render_realtime_frame_into(
-                    &mut buf, scene, &bvh, &baked_env, &rt_cfg, history, use_taa,
+                    &mut buf, scene, bvh, baked_env, &rt_cfg, history, use_taa,
                 );
             }
             buf
         }
-        RenderEngineKind::Path => path_cycles::render_path_cycles(scene, &bvh, &baked_env, cfg),
+        RenderEngineKind::Path => path_cycles::render_path_cycles(scene, bvh, baked_env, cfg),
     };
 
     if cfg.engine == RenderEngineKind::Path {
@@ -118,7 +128,7 @@ pub fn render_scene_with_history(
     } else {
         rgba8.clone()
     };
-    let audit = oracle::audit_render(scene, &bvh, &buffers, &audit_rgba, &audit_cfg, elapsed_ms);
+    let audit = oracle::audit_render(scene, bvh, &buffers, &audit_rgba, &audit_cfg, elapsed_ms);
     let summary = audit.format_summary(scene, cfg);
 
     RenderOutput { buffers, rgba8, audit, summary }

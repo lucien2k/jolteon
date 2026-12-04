@@ -300,6 +300,20 @@ impl Light {
         }
     }
 
+    pub fn area_disk(name: impl Into<String>, pos: Vec3, target: Vec3, radius: f32, color: Vec3, power: f32) -> Self {
+        let dir = (target - pos).normalize();
+        let up = if dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+        Self {
+            name: name.into(),
+            kind: LightKind::AreaDisk { radius: radius.max(0.005), spread_rad: PI },
+            pos,
+            dir,
+            up,
+            color,
+            power,
+        }
+    }
+
     pub fn sun(name: impl Into<String>, dir_to_sun: Vec3, color: Vec3, irradiance: f32, angle_deg: f32) -> Self {
         Self {
             name: name.into(),
@@ -480,6 +494,10 @@ pub struct RenderConfig {
     pub include_collision_hulls: bool,
     pub lod_level: u8,
     pub transparent_bg: bool,
+    /// Indirect bounce radiance luminance clamp (`<= 0.0` disables clamping for unbiased verification).
+    pub indirect_clamp: f32,
+    /// Secondary-bounce glossy roughness clamping (Filter Glossy; `false` for unbiased verification).
+    pub filter_glossy: bool,
 }
 
 impl Default for RenderConfig {
@@ -509,14 +527,18 @@ impl Default for RenderConfig {
             include_collision_hulls: false,
             lod_level: 0,
             transparent_bg: false,
+            indirect_clamp: 10.0,
+            filter_glossy: true,
         }
     }
 }
 
 /// Complete Scene IR shared across CPU, WASM, DSL, MCP, and future GPU crate.
+/// Heavy payloads (`meshes` via `Arc<Mesh>`, `textures` via `Arc<Vec<u8>>` inside `Texture2D`)
+/// make `Scene::clone()` genuinely O(1) CoW for transactional `Session::snapshot()`.
 #[derive(Clone, Debug)]
 pub struct Scene {
-    pub meshes: Vec<Mesh>,
+    pub meshes: Vec<std::sync::Arc<Mesh>>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture2D>,
     pub objects: Vec<SceneObject>,
@@ -567,7 +589,7 @@ impl Scene {
         mesh.ensure_tangents();
         mesh.recompute_bounds();
         let idx = self.meshes.len();
-        self.meshes.push(mesh);
+        self.meshes.push(std::sync::Arc::new(mesh));
         idx
     }
 

@@ -73,7 +73,6 @@ fn sobol_1d(mut idx: u32, dim: u32) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub struct ZSobolSampler {
     morton_idx: u32,
-    sample_idx: u32,
     dim: u32,
     seed: u32,
 }
@@ -82,16 +81,19 @@ impl ZSobolSampler {
     #[inline(always)]
     pub fn new(px: u32, py: u32, sample_idx: u32, log2_spp: u32, seed: u32) -> Self {
         let morton_idx = (morton2d(px, py) << log2_spp) | sample_idx;
-        Self { morton_idx, sample_idx, dim: 0, seed }
+        Self { morton_idx, dim: 0, seed }
     }
 
     #[inline(always)]
     pub fn next_1d(&mut self) -> f32 {
         let d = self.dim;
         self.dim = self.dim.wrapping_add(1);
+        // Burley (2020) / pbrt-v4 ZSobol 1D: Owen-permute the Morton sample index per dimension
+        // (preserving exact dyadic 1D strata for every power-of-2 spp), then apply Van der Corput
+        // bit-reversal + independent output Owen scramble.
         let s_idx = owen_scramble(self.morton_idx, hash_u32(self.seed ^ d.wrapping_mul(0x9e37_79b9)));
-        let raw = sobol_1d(s_idx ^ self.sample_idx.wrapping_mul(d), d);
-        let scrambled = owen_scramble(raw, hash_u32(self.seed ^ (d + 1).wrapping_mul(0x85eb_ca6b)));
+        let raw = sobol_1d(s_idx, 0);
+        let scrambled = owen_scramble(raw, hash_u32(self.seed ^ (d.wrapping_add(1)).wrapping_mul(0x85eb_ca6b)));
         ((scrambled >> 8) as f32) * (1.0 / 16_777_216.0)
     }
 

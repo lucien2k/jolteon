@@ -11,7 +11,7 @@ use jolteon_cpu::loaders::load_scene_bytes;
 use jolteon_cpu::loaders::load_scene_path;
 use jolteon_cpu::oracle::probe_pixel;
 use jolteon_cpu::realtime::TemporalHistory;
-use jolteon_cpu::{render_contact_sheet, render_scene_with_history, RenderOutput};
+use jolteon_cpu::{render_contact_sheet, RenderOutput};
 use jolteon_ir::{
     kelvin_to_rgb, DenoiseMode, EnvPreset, Light, LightKind, Mat4, Material, OpenPbrParams,
     RenderConfig, RenderEngineKind, Scene, SceneObject, ToneMapper, Vec3, PI,
@@ -78,10 +78,77 @@ pub struct Session {
     pub vars: BTreeMap<String, Vec<usize>>,
     pub last_render: Option<RenderOutput>,
     pub temporal: TemporalHistory,
+    cached_bvh: Option<(u64, std::sync::Arc<SceneBvh>)>,
+    cached_env: Option<(u64, std::sync::Arc<jolteon_cpu::env::BakedEnv>)>,
     history: Vec<SessionSnapshot>,
     checkpoints: BTreeMap<String, SessionSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub base_dir: Option<std::path::PathBuf>,
+}
+
+fn scene_geom_fingerprint(scene: &Scene, cfg: &RenderConfig) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(&mut h, cfg.include_collision_hulls as u64);
+    mix(&mut h, cfg.lod_level as u64);
+    mix(&mut h, scene.meshes.len() as u64);
+    mix(&mut h, scene.objects.len() as u64);
+    for m in &scene.meshes {
+        mix(&mut h, std::sync::Arc::as_ptr(m) as usize as u64);
+        mix(&mut h, m.indices.len() as u64);
+    }
+    for o in &scene.objects {
+        mix(&mut h, o.mesh_idx as u64);
+        mix(&mut h, o.visible as u64);
+        mix(&mut h, o.is_collision_hull as u64);
+        mix(&mut h, o.is_shadow_catcher as u64);
+        mix(&mut h, o.lod_level as u64);
+        mix(&mut h, o.material_override.unwrap_or(u32::MAX) as u64);
+        for &f in &o.transform.cols[0] { mix(&mut h, f.to_bits() as u64); }
+        for &f in &o.transform.cols[1] { mix(&mut h, f.to_bits() as u64); }
+        for &f in &o.transform.cols[2] { mix(&mut h, f.to_bits() as u64); }
+        for &f in &o.transform.cols[3] { mix(&mut h, f.to_bits() as u64); }
+    }
+    h
+}
+
+fn scene_env_fingerprint(scene: &Scene) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(&mut h, scene.env.exposure_ev.to_bits() as u64);
+    mix(&mut h, scene.env.rotation_deg.to_bits() as u64);
+    match &scene.env.preset {
+        EnvPreset::StudioSoft => mix(&mut h, 1),
+        EnvPreset::Studio3Point => mix(&mut h, 2),
+        EnvPreset::ProductDarkRim => mix(&mut h, 3),
+        EnvPreset::ArchOvercast => mix(&mut h, 4),
+        EnvPreset::ClearDaySky => mix(&mut h, 5),
+        EnvPreset::GoldenHourSky => mix(&mut h, 6),
+        EnvPreset::Solid(c) => {
+            mix(&mut h, 7);
+            mix(&mut h, c.x.to_bits() as u64);
+            mix(&mut h, c.y.to_bits() as u64);
+            mix(&mut h, c.z.to_bits() as u64);
+        }
+        EnvPreset::PhysicalSky { sun_elevation_deg, sun_azimuth_deg, air_density, dust_density, ozone_density, altitude_m } => {
+            mix(&mut h, 8);
+            for f in [*sun_elevation_deg, *sun_azimuth_deg, *air_density, *dust_density, *ozone_density, *altitude_m] {
+                mix(&mut h, f.to_bits() as u64);
+            }
+        }
+        EnvPreset::Hdri(t) => {
+            mix(&mut h, 9);
+            mix(&mut h, std::sync::Arc::as_ptr(&t.rgba8) as usize as u64);
+            mix(&mut h, std::sync::Arc::as_ptr(&t.rgba32f) as usize as u64);
+        }
+    }
+    h
 }
 
 impl Default for Session {
@@ -96,11 +163,43 @@ impl Session {
             vars: BTreeMap::new(),
             last_render: None,
             temporal: TemporalHistory::new(),
+            cached_bvh: None,
+            cached_env: None,
             history: Vec::new(),
             checkpoints: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             base_dir: None,
         }
+    }
+
+    /// Return a cached `SceneBvh`, rebuilding only when geometry/transforms/LOD change.
+    pub fn get_or_build_bvh(&mut self) -> std::sync::Arc<SceneBvh> {
+        let key = scene_geom_fingerprint(&self.scene, &self.config);
+        if let Some((k, ref b)) = self.cached_bvh {
+            if k == key {
+                return std::sync::Arc::clone(b);
+            }
+        }
+        let b = std::sync::Arc::new(SceneBvh::build(
+            &self.scene,
+            self.config.include_collision_hulls,
+            self.config.lod_level,
+        ));
+        self.cached_bvh = Some((key, std::sync::Arc::clone(&b)));
+        b
+    }
+
+    /// Return a cached `BakedEnv`, rebuilding only when environment settings change.
+    pub fn get_or_build_env(&mut self) -> std::sync::Arc<jolteon_cpu::env::BakedEnv> {
+        let key = scene_env_fingerprint(&self.scene);
+        if let Some((k, ref e)) = self.cached_env {
+            if k == key {
+                return std::sync::Arc::clone(e);
+            }
+        }
+        let e = std::sync::Arc::new(jolteon_cpu::env::BakedEnv::build(&self.scene.env));
+        self.cached_env = Some((key, std::sync::Arc::clone(&e)));
+        e
     }
 
     fn snapshot(&self) -> SessionSnapshot {
@@ -140,6 +239,8 @@ impl Session {
         self.config = RenderConfig::default();
         self.vars.clear();
         self.last_render = None;
+        self.cached_bvh = None;
+        self.cached_env = None;
         self.temporal.reset();
         self.history.clear();
         self.checkpoints.clear();
@@ -178,8 +279,36 @@ impl Session {
     }
 
     /// Evaluate a `Jolteon-Pipe` script; if `strict` is true and render/strict fails, rolls back atomically.
+    /// Reuses cached `SceneBvh` and `BakedEnv` across camera/lighting/material edits (0 ms rebuild).
     pub fn eval(&mut self, code: &str, strict: bool) -> EvalResult {
-        self.eval_with(code, strict, render_scene_with_history)
+        let prev = self.snapshot();
+        self.history.push(prev.clone());
+        self.config.strict = strict;
+
+        let statements = merge_multiline_statements(code);
+        let mut did_render = false;
+        for stmt in &statements {
+            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+                if strict {
+                    self.restore(prev);
+                    self.history.pop();
+                }
+                return EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false };
+            }
+        }
+
+        let bvh = self.get_or_build_bvh();
+        let env = self.get_or_build_env();
+        let out = jolteon_cpu::render_scene_with_cache(&self.scene, &bvh, &env, &self.config, &mut self.temporal);
+        let ok = out.audit.strict_pass;
+        let summary = out.summary.clone();
+        if !ok && strict {
+            self.restore(prev);
+            self.history.pop();
+            return EvalResult { ok: false, summary, rendered: false };
+        }
+        self.last_render = Some(out);
+        EvalResult { ok, summary, rendered: true }
     }
 
     /// Evaluate a `Jolteon-Pipe` script using a custom render backend (e.g. Tier 2 Metal GPU).
@@ -215,14 +344,18 @@ impl Session {
         EvalResult { ok, summary, rendered: true }
     }
 
-    /// Inspect current scene (renders if stale; optional `(u,v)` ray probe).
+    /// Inspect current scene (renders if stale; optional `(u,v)` ray probe using cached BVH).
     pub fn inspect(&mut self, probe_uv: Option<(f32, f32)>) -> String {
         if self.last_render.is_none() {
-            self.last_render = Some(render_scene_with_history(&self.scene, &self.config, &mut self.temporal));
+            let bvh = self.get_or_build_bvh();
+            let env = self.get_or_build_env();
+            self.last_render = Some(jolteon_cpu::render_scene_with_cache(
+                &self.scene, &bvh, &env, &self.config, &mut self.temporal,
+            ));
         }
         let mut text = self.last_render.as_ref().unwrap().summary.clone();
         if let Some((u, v)) = probe_uv {
-            let bvh = SceneBvh::build(&self.scene, self.config.include_collision_hulls, self.config.lod_level);
+            let bvh = self.get_or_build_bvh();
             let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
             text.push_str(&probe_pixel(&self.scene, &bvh, u, v, aspect));
             text.push('\n');
@@ -232,7 +365,11 @@ impl Session {
 
     pub fn export_png(&mut self) -> Vec<u8> {
         if self.last_render.is_none() {
-            self.last_render = Some(render_scene_with_history(&self.scene, &self.config, &mut self.temporal));
+            let bvh = self.get_or_build_bvh();
+            let env = self.get_or_build_env();
+            self.last_render = Some(jolteon_cpu::render_scene_with_cache(
+                &self.scene, &bvh, &env, &self.config, &mut self.temporal,
+            ));
         }
         let r = self.last_render.as_ref().unwrap();
         encode_png_rgba(self.config.width, self.config.height, &r.rgba8)
@@ -240,7 +377,11 @@ impl Session {
 
     pub fn export_exr(&mut self) -> Vec<u8> {
         if self.last_render.is_none() {
-            self.last_render = Some(render_scene_with_history(&self.scene, &self.config, &mut self.temporal));
+            let bvh = self.get_or_build_bvh();
+            let env = self.get_or_build_env();
+            self.last_render = Some(jolteon_cpu::render_scene_with_cache(
+                &self.scene, &bvh, &env, &self.config, &mut self.temporal,
+            ));
         }
         let r = self.last_render.as_ref().unwrap();
         encode_openexr(&r.buffers, &self.scene)
@@ -389,10 +530,19 @@ impl Session {
                         altitude_m: args.f32_kw("alt").unwrap_or(0.0),
                     },
                     "solid" => EnvPreset::Solid(Vec3::from_array(args.vec3_kw("color").unwrap_or([0.15, 0.15, 0.16]))),
-                    other if other.ends_with(".hdr") => {
+                    other if other.ends_with(".hdr") || other.ends_with(".pic") => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let bytes = std::fs::read(preset_name).map_err(|e| format!("env hdr: {e}"))?;
+                            let p = std::path::Path::new(preset_name);
+                            let resolved = if p.is_absolute() || p.exists() {
+                                p.to_path_buf()
+                            } else if let Some(ref bd) = self.base_dir {
+                                bd.join(p)
+                            } else {
+                                p.to_path_buf()
+                            };
+                            let bytes = std::fs::read(&resolved)
+                                .map_err(|e| format!("env hdr '{}': {e}", resolved.display()))?;
                             EnvPreset::Hdri(jolteon_cpu::env::load_radiance_hdr(preset_name, &bytes)?)
                         }
                         #[cfg(target_arch = "wasm32")]
