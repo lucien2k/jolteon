@@ -1,0 +1,9 @@
+/target
+/.jolteon_cache
+/out
+/bench/cc0_assets
+/bench/golden_refs
+*.png
+*.exr
+*.jscene
+.DS_Store

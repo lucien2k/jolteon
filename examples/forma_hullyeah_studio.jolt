@@ -1,0 +1,9 @@
+# End-to-end Forma -> Hullyeah -> Jolteon Studio Render
+# Loads Hullyeah-conditioned Forma CAD housing (embedded tangent-space Normal + SDF-AO + ORM; UCX_* hulls auto-hidden)
+stage = studio_cyclorama(size=18, color=(0.15, 0.16, 0.19), rough=0.84)
+hero = import("../out/housing_conditioned.glb", as="housing") | place(z=0.0)
+rig = env("studio_3point", ev=0.0, rot=25)
+  + area_light("key", size=(2.8, 1.8), ev=4.0, temp=5500) | aim(hero, az=38, el=42, dist=5.5)
+  + area_light("rim", size=(1.2, 3.0), ev=3.4, temp=7600) | aim(hero, az=-138, el=26, dist=5.0)
+cam = camera(fov=38) | frame(hero, fill=0.68, az=32, el=24)
+render(engine="pt", res=(512, 512), spp=32, tone="agx", denoise="atrous", bloom=0.02, strict=true)

@@ -1,0 +1,23 @@
+# Jolteon Real-Time Mode Showcase (3-Cascade CSM + SIMD V-Buffer + GTAO + 4-frame Halton YCoCg TAA)
+stage = studio_cyclorama(size=22, color=(0.14, 0.15, 0.18), rough=0.82)
+
+steel_torus = torus(0.55, 0.18, z0=0.02)
+  | move(-0.75, 0.0, 0.0)
+  | rot(28, 0, 15)
+  | place(z=0.0)
+  | mat("brushed_steel", base=(0.72, 0.76, 0.82), metallic=0.96, rough=0.20, aniso=0.6)
+
+paint_orb = sphere(0.45, z0=0.0)
+  | move(0.35, -0.15, 0.0)
+  | mat("car_paint", base=(0.62, 0.06, 0.08), metallic=0.35, rough=0.26, coat=1.0, coat_rough=0.03)
+
+glass_cyl = cyl(0.28, 0.85, z0=0.0)
+  | move(1.15, 0.25, 0.0)
+  | mat("glass", trans=1.0, ior=1.52, rough=0.02, trans_color=(0.90, 0.98, 0.96))
+
+rig = env("studio_3point", ev=0.0, rot=25)
+  + area_light("key", size=(2.6, 1.6), ev=4.0, temp=5500) | aim(paint_orb, az=38, el=42, dist=5.0)
+  + area_light("rim", size=(1.2, 3.0), ev=3.4, temp=7600) | aim(paint_orb, az=-138, el=26, dist=4.6)
+
+cam = camera(fov=40) | frame(fill=0.70, az=22, el=20)
+render(engine="realtime", res=(1024, 1024), csm=3, taa=4, fxaa=true, tone="agx", strict=true)

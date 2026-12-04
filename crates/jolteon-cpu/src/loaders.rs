@@ -1,0 +1,1018 @@
+//! Zero-dependency Scene Loaders (`.glb`, `.obj`, `.stl`, `.usda`) with first-class Forma & Hullyeah interop:
+//! - glTF 2.0 `.glb`: full PBR + KHR extensions (`ior`, `transmission`, `volume`, `clearcoat`, `specular`,
+//!   `emissive_strength`, `sheen`, `anisotropy`, `iridescence`, `unlit`, `texture_transform`, `lights_punctual`),
+//!   embedded PNG texture decoding, vertex `TANGENT` (Hullyeah normal maps), auto-flagging `UCX_*` collision hulls
+//!   & `*_LOD1`/`*_LOD2` LOD meshes, Y-up -> Z-up transform.
+//! - Wavefront `.obj`, Binary & ASCII `.stl`, Minimal OpenUSD `.usda`.
+
+use crate::encode::decode_png_rgba;
+use crate::jpeg::decode_jpeg_rgba;
+use crate::sampler::parallel_for_chunks;
+use jolteon_ir::{
+    CameraProjection, Light, Mat4, Material, MaterialTextures, Mesh, OpenPbrParams, Scene,
+    SceneObject, Texture2D, UvTransform, Vec2, Vec3, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK,
+    LOBE_DOUBLE_SIDED, LOBE_UNLIT,
+};
+use std::collections::BTreeMap;
+
+/// Auto-classify Hullyeah / Unreal collision hull names (`UCX_*`, `UBX_*`, `USP_*`, `UCP_*`).
+pub fn is_collision_hull_name(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    u.starts_with("UCX_") || u.starts_with("UBX_") || u.starts_with("USP_") || u.starts_with("UCP_")
+}
+
+/// Auto-detect LOD level from node/mesh name (`*_LOD1`, `*_LOD2`, or bare `LOD1`/`LOD2` in Hullyeah `.usda`).
+pub fn detect_lod_level(name: &str) -> u8 {
+    let u = name.to_ascii_uppercase();
+    if let Some(pos) = u.rfind("_LOD") {
+        if let Ok(n) = u[pos + 4..].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u8>() {
+            return n;
+        }
+    }
+    if let Some(rest) = u.strip_prefix("LOD") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = rest.parse::<u8>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+/// Auto-detect and decode PNG or baseline JPEG bytes into `(width, height, rgba8)`.
+pub fn decode_image_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        decode_png_rgba(bytes)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        decode_jpeg_rgba(bytes)
+    } else {
+        Err("image: unsupported format (expected PNG or baseline JPEG)".into())
+    }
+}
+
+/// Dispatch loader by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`, `.blend`).
+pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str) -> Result<Vec<usize>, String> {
+    match ext.to_ascii_lowercase().as_str() {
+        "glb" => load_glb(scene, bytes, alias),
+        "gltf" => {
+            if bytes.starts_with(b"glTF") {
+                load_glb(scene, bytes, alias)
+            } else {
+                load_gltf_bytes(scene, bytes, None, alias)
+            }
+        }
+        "obj" => load_obj(scene, bytes, alias),
+        "stl" => load_stl(scene, bytes, alias),
+        "usda" => load_usda(scene, bytes, alias),
+        "blend" => crate::blend::load_blend_sdna(scene, bytes, alias),
+        other => Err(format!("unsupported format '.{other}' (expected .glb, .gltf, .obj, .stl, .usda, .blend)")),
+    }
+}
+
+/// Load a scene from a filesystem path (supports `.gltf` with external `.bin`/`.jpg`/`.png` resources!).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_scene_path(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
+    if ext == "gltf" && !bytes.starts_with(b"glTF") {
+        load_gltf_bytes(scene, &bytes, path.parent(), alias)
+    } else {
+        load_scene_bytes(scene, &bytes, &ext, alias)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Minimal Zero-Dep JSON Parser (for glTF 2.0 `.glb`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub enum JVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(BTreeMap<String, JVal>),
+}
+
+impl JVal {
+    pub fn get(&self, k: &str) -> Option<&JVal> {
+        match self { JVal::Obj(m) => m.get(k), _ => None }
+    }
+    pub fn as_str(&self) -> Option<&str> { match self { JVal::Str(s) => Some(s), _ => None } }
+    pub fn as_f32(&self) -> Option<f32> { match self { JVal::Num(n) => Some(*n as f32), _ => None } }
+    pub fn as_usize(&self) -> Option<usize> { match self { JVal::Num(n) => Some(*n as usize), _ => None } }
+    pub fn as_bool(&self) -> Option<bool> { match self { JVal::Bool(b) => Some(*b), _ => None } }
+    pub fn as_arr(&self) -> Option<&[JVal]> { match self { JVal::Arr(a) => Some(a), _ => None } }
+    pub fn as_vec3(&self) -> Option<[f32; 3]> {
+        let a = self.as_arr()?;
+        if a.len() >= 3 {
+            Some([a[0].as_f32()?, a[1].as_f32()?, a[2].as_f32()?])
+        } else { None }
+    }
+}
+
+pub fn parse_json(src: &str) -> Result<JVal, String> {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let v = j_val(b, &mut i)?;
+    Ok(v)
+}
+
+fn j_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') { *i += 1; }
+}
+
+fn j_str(b: &[u8], i: &mut usize) -> Result<String, String> {
+    if *i >= b.len() || b[*i] != b'"' { return Err("json: expected string".into()); }
+    *i += 1;
+    let mut s = String::new();
+    while *i < b.len() {
+        let c = b[*i];
+        *i += 1;
+        if c == b'"' { return Ok(s); }
+        if c == b'\\' && *i < b.len() {
+            let e = b[*i]; *i += 1;
+            match e {
+                b'"' => s.push('"'), b'\\' => s.push('\\'), b'/' => s.push('/'),
+                b'n' => s.push('\n'), b'r' => s.push('\r'), b't' => s.push('\t'),
+                b'u' if *i + 4 <= b.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&b[*i..*i + 4]) {
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(cp) { s.push(ch); }
+                        }
+                    }
+                    *i += 4;
+                }
+                _ => s.push(e as char),
+            }
+        } else {
+            s.push(c as char);
+        }
+    }
+    Err("json: unterminated string".into())
+}
+
+fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
+    j_ws(b, i);
+    if *i >= b.len() { return Err("json: unexpected EOF".into()); }
+    match b[*i] {
+        b'"' => Ok(JVal::Str(j_str(b, i)?)),
+        b'{' => {
+            *i += 1;
+            let mut m = BTreeMap::new();
+            j_ws(b, i);
+            if *i < b.len() && b[*i] == b'}' { *i += 1; return Ok(JVal::Obj(m)); }
+            loop {
+                j_ws(b, i);
+                let k = j_str(b, i)?;
+                j_ws(b, i);
+                if *i >= b.len() || b[*i] != b':' { return Err("json: expected ':'".into()); }
+                *i += 1;
+                let v = j_val(b, i)?;
+                m.insert(k, v);
+                j_ws(b, i);
+                if *i < b.len() && b[*i] == b',' { *i += 1; continue; }
+                if *i < b.len() && b[*i] == b'}' { *i += 1; break; }
+                return Err("json: expected ',' or '}'".into());
+            }
+            Ok(JVal::Obj(m))
+        }
+        b'[' => {
+            *i += 1;
+            let mut a = Vec::new();
+            j_ws(b, i);
+            if *i < b.len() && b[*i] == b']' { *i += 1; return Ok(JVal::Arr(a)); }
+            loop {
+                a.push(j_val(b, i)?);
+                j_ws(b, i);
+                if *i < b.len() && b[*i] == b',' { *i += 1; continue; }
+                if *i < b.len() && b[*i] == b']' { *i += 1; break; }
+                return Err("json: expected ',' or ']'".into());
+            }
+            Ok(JVal::Arr(a))
+        }
+        b't' if b[*i..].starts_with(b"true") => { *i += 4; Ok(JVal::Bool(true)) }
+        b'f' if b[*i..].starts_with(b"false") => { *i += 5; Ok(JVal::Bool(false)) }
+        b'n' if b[*i..].starts_with(b"null") => { *i += 4; Ok(JVal::Null) }
+        _ => {
+            let start = *i;
+            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                *i += 1;
+            }
+            let s = std::str::from_utf8(&b[start..*i]).map_err(|_| "json: utf8 num")?;
+            let n: f64 = s.parse().map_err(|_| format!("json: bad number '{s}'"))?;
+            Ok(JVal::Num(n))
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// glTF 2.0 `.glb` Loader (Forma + Hullyeah + Standard glTF 2.0 KHR)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn decode_base64_data_uri(uri: &str) -> Option<Vec<u8>> {
+    let (_, payload) = uri.split_once(";base64,")?;
+    let mut out = Vec::with_capacity((payload.len() * 3) / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for b in payload.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn load_gltf_bytes(
+    scene: &mut Scene,
+    json_bytes: &[u8],
+    base_dir: Option<&std::path::Path>,
+    alias: &str,
+) -> Result<Vec<usize>, String> {
+    let json_str = std::str::from_utf8(json_bytes).map_err(|_| "gltf: invalid utf8 JSON")?;
+    let root = parse_json(json_str)?;
+    let buffers_j = root.get("buffers").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let mut owned_bufs: Vec<Vec<u8>> = Vec::with_capacity(buffers_j.len());
+    for bj in buffers_j {
+        if let Some(uri) = bj.get("uri").and_then(|v| v.as_str()) {
+            if let Some(data) = decode_base64_data_uri(uri) {
+                owned_bufs.push(data);
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let p = match base_dir {
+                        Some(bd) => bd.join(uri),
+                        None => std::path::PathBuf::from(uri),
+                    };
+                    let data = std::fs::read(&p)
+                        .map_err(|e| format!("gltf: failed to read buffer '{}': {e}", p.display()))?;
+                    owned_bufs.push(data);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = base_dir;
+                    return Err(format!("gltf: external buffer '{uri}' requires .glb or data: URI in WASM"));
+                }
+            }
+        } else {
+            owned_bufs.push(Vec::new());
+        }
+    }
+    let buf_refs: Vec<&[u8]> = owned_bufs.iter().map(|b| b.as_slice()).collect();
+    load_gltf_core(scene, &root, &buf_refs, base_dir, alias)
+}
+
+pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err("glb: invalid magic header".into());
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 { return Err(format!("glb: unsupported glTF version {version}")); }
+
+    let mut pos = 12usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: &[u8] = &[];
+    while pos + 8 <= bytes.len() {
+        let clen = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let ctype = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
+        pos += 8;
+        if pos + clen > bytes.len() { break; }
+        match ctype {
+            0x4E4F_534A => json_slice = Some(&bytes[pos..pos + clen]),
+            0x004E_4942 => bin_slice = &bytes[pos..pos + clen],
+            _ => {}
+        }
+        pos += clen;
+    }
+    let json_str = std::str::from_utf8(json_slice.ok_or("glb: missing JSON chunk")?)
+        .map_err(|_| "glb: invalid utf8 JSON")?;
+    let root = parse_json(json_str)?;
+    load_gltf_core(scene, &root, &[bin_slice], None, alias)
+}
+
+fn load_gltf_core(
+    scene: &mut Scene,
+    root: &JVal,
+    buffers: &[&[u8]],
+    base_dir: Option<&std::path::Path>,
+    alias: &str,
+) -> Result<Vec<usize>, String> {
+    let buffer_views = root.get("bufferViews").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let accessors = root.get("accessors").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let images = root.get("images").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let textures_j = root.get("textures").and_then(|v| v.as_arr()).unwrap_or(&[]);
+
+    // 1. Resolve & decode PNG/JPEG images (bufferView, data: URI, or external files) in parallel across all CPU cores
+    let mut gltf_tex_to_scene: Vec<Option<u32>> = vec![None; textures_j.len()];
+    enum ImgSource<'a> {
+        None,
+        Slice(&'a [u8]),
+        Owned(Vec<u8>),
+        #[cfg(not(target_arch = "wasm32"))]
+        File(std::path::PathBuf),
+    }
+    let mut img_sources: Vec<ImgSource> = Vec::with_capacity(images.len());
+    for img in images {
+        if let Some(bv_i) = img.get("bufferView").and_then(|v| v.as_usize()) {
+            if let Some(bv) = buffer_views.get(bv_i) {
+                let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
+                let off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+                let len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
+                let slice = buffers.get(buf_i).copied().unwrap_or(&[]);
+                if off + len <= slice.len() {
+                    img_sources.push(ImgSource::Slice(&slice[off..off + len]));
+                    continue;
+                }
+            }
+        } else if let Some(uri) = img.get("uri").and_then(|v| v.as_str()) {
+            if let Some(data) = decode_base64_data_uri(uri) {
+                img_sources.push(ImgSource::Owned(data));
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let p = match base_dir {
+                    Some(bd) => bd.join(uri),
+                    None => std::path::PathBuf::from(uri),
+                };
+                img_sources.push(ImgSource::File(p));
+                continue;
+            }
+        }
+        img_sources.push(ImgSource::None);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = base_dir;
+
+    let mut decoded_images: Vec<Option<(u32, u32, Vec<u8>)>> = vec![None; images.len()];
+    let dec_ptr = decoded_images.as_mut_ptr() as usize;
+    parallel_for_chunks(images.len(), |img_i| {
+        let dec = match &img_sources[img_i] {
+            ImgSource::Slice(s) => decode_image_rgba(s).ok(),
+            ImgSource::Owned(v) => decode_image_rgba(v).ok(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ImgSource::File(p) => std::fs::read(p).ok().and_then(|b| decode_image_rgba(&b).ok()),
+            ImgSource::None => None,
+        };
+        if let Some(d) = dec {
+            // SAFETY: each chunk `img_i` exclusively writes `decoded_images[img_i]`.
+            unsafe {
+                *(dec_ptr as *mut Option<(u32, u32, Vec<u8>)>).add(img_i) = Some(d);
+            }
+        }
+    });
+
+    let mut register_tex = |scene: &mut Scene, tex_idx: usize, is_srgb: bool| -> Option<u32> {
+        let src_i = textures_j.get(tex_idx)?.get("source")?.as_usize()?;
+        let (tw, th, ref rgba) = decoded_images.get(src_i)?.as_ref()?;
+        let id = scene.add_texture(Texture2D::from_rgba8(
+            format!("{alias}_tex{tex_idx}"), *tw, *th, rgba.clone(), is_srgb,
+        ));
+        if tex_idx < gltf_tex_to_scene.len() {
+            gltf_tex_to_scene[tex_idx] = Some(id);
+        }
+        Some(id)
+    };
+
+    // 2. Parse materials (OpenPBR v1.1.2 + KHR extensions)
+    let mats_j = root.get("materials").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let mut mat_map: Vec<u32> = Vec::with_capacity(mats_j.len());
+    for (mi, mj) in mats_j.iter().enumerate() {
+        let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("gltf_mat").to_string();
+        let mut pbr = OpenPbrParams::default();
+        // glTF 2.0 spec §3.7.2.1 defaults: omitted baseColorFactor=[1,1,1,1], metallicFactor=1.0, roughnessFactor=1.0
+        pbr.base_color = [1.0, 1.0, 1.0];
+        pbr.base_metalness = 1.0;
+        pbr.specular_roughness = 1.0;
+        let mut mtex = MaterialTextures::new();
+
+        if let Some(pmr) = mj.get("pbrMetallicRoughness") {
+            if let Some(bcf) = pmr.get("baseColorFactor").and_then(|v| v.as_arr()) {
+                if bcf.len() >= 3 {
+                    pbr.base_color = [
+                        bcf[0].as_f32().unwrap_or(1.0),
+                        bcf[1].as_f32().unwrap_or(1.0),
+                        bcf[2].as_f32().unwrap_or(1.0),
+                    ];
+                }
+                if bcf.len() >= 4 { pbr.opacity = bcf[3].as_f32().unwrap_or(1.0); }
+            }
+            if let Some(mf) = pmr.get("metallicFactor").and_then(|v| v.as_f32()) {
+                pbr.base_metalness = mf;
+            }
+            if let Some(rf) = pmr.get("roughnessFactor").and_then(|v| v.as_f32()) {
+                pbr.specular_roughness = rf;
+            }
+            if let Some(bct) = pmr.get("baseColorTexture") {
+                if let Some(ti) = bct.get("index").and_then(|v| v.as_usize()) {
+                    mtex.base_color = register_tex(scene, ti, true);
+                }
+                if let Some(tt) = bct.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
+                    mtex.uv_transform = parse_uv_transform(tt);
+                }
+            }
+            if let Some(mrt) = pmr.get("metallicRoughnessTexture") {
+                if let Some(ti) = mrt.get("index").and_then(|v| v.as_usize()) {
+                    mtex.metallic_roughness = register_tex(scene, ti, false);
+                }
+            }
+        }
+        if let Some(nt) = mj.get("normalTexture") {
+            if let Some(ti) = nt.get("index").and_then(|v| v.as_usize()) {
+                mtex.normal = register_tex(scene, ti, false);
+            }
+            if let Some(sc) = nt.get("scale").and_then(|v| v.as_f32()) {
+                mtex.normal_scale = sc;
+            }
+        }
+        if let Some(ot) = mj.get("occlusionTexture") {
+            if let Some(ti) = ot.get("index").and_then(|v| v.as_usize()) {
+                mtex.occlusion = register_tex(scene, ti, false);
+            }
+            if let Some(st) = ot.get("strength").and_then(|v| v.as_f32()) {
+                mtex.occlusion_strength = st;
+            }
+        }
+        if let Some(ef) = mj.get("emissiveFactor").and_then(|v| v.as_vec3()) {
+            pbr.emission_color = ef;
+            if ef[0] + ef[1] + ef[2] > 1e-5 { pbr.emission_luminance = 1.0; }
+        }
+        if let Some(et) = mj.get("emissiveTexture") {
+            if let Some(ti) = et.get("index").and_then(|v| v.as_usize()) {
+                mtex.emissive = register_tex(scene, ti, true);
+            }
+        }
+        if let Some(am) = mj.get("alphaMode").and_then(|v| v.as_str()) {
+            match am {
+                "MASK" => pbr.flags |= LOBE_ALPHA_MASK,
+                "BLEND" => pbr.flags |= LOBE_ALPHA_BLEND,
+                _ => {}
+            }
+        }
+        if let Some(ac) = mj.get("alphaCutoff").and_then(|v| v.as_f32()) { pbr.alpha_cutoff = ac; }
+        if mj.get("doubleSided").and_then(|v| v.as_bool()).unwrap_or(false) { pbr.flags |= LOBE_DOUBLE_SIDED; }
+
+        // KHR extensions
+        if let Some(ext) = mj.get("extensions") {
+            if let Some(v) = ext.get("KHR_materials_ior").and_then(|e| e.get("ior")).and_then(|v| v.as_f32()) {
+                pbr.specular_ior = v;
+            }
+            if let Some(v) = ext.get("KHR_materials_transmission").and_then(|e| e.get("transmissionFactor")).and_then(|v| v.as_f32()) {
+                pbr.transmission_weight = v;
+            }
+            if let Some(vol) = ext.get("KHR_materials_volume") {
+                if let Some(ad) = vol.get("attenuationDistance").and_then(|v| v.as_f32()) { pbr.transmission_depth = ad; }
+                if let Some(ac) = vol.get("attenuationColor").and_then(|v| v.as_vec3()) { pbr.transmission_color = ac; }
+            }
+            if let Some(cc) = ext.get("KHR_materials_clearcoat") {
+                if let Some(f) = cc.get("clearcoatFactor").and_then(|v| v.as_f32()) { pbr.coat_weight = f; }
+                if let Some(r) = cc.get("clearcoatRoughnessFactor").and_then(|v| v.as_f32()) { pbr.coat_roughness = r; }
+            }
+            if let Some(sp) = ext.get("KHR_materials_specular") {
+                if let Some(f) = sp.get("specularFactor").and_then(|v| v.as_f32()) { pbr.specular_weight = f; }
+                if let Some(c) = sp.get("specularColorFactor").and_then(|v| v.as_vec3()) { pbr.specular_color = c; }
+            }
+            if let Some(es) = ext.get("KHR_materials_emissive_strength").and_then(|e| e.get("emissiveStrength")).and_then(|v| v.as_f32()) {
+                pbr.emission_luminance *= es;
+            }
+            if let Some(sh) = ext.get("KHR_materials_sheen") {
+                if let Some(c) = sh.get("sheenColorFactor").and_then(|v| v.as_vec3()) {
+                    pbr.fuzz_color = c;
+                    pbr.fuzz_weight = c[0].max(c[1]).max(c[2]);
+                }
+                if let Some(r) = sh.get("sheenRoughnessFactor").and_then(|v| v.as_f32()) { pbr.fuzz_roughness = r; }
+            }
+            if let Some(an) = ext.get("KHR_materials_anisotropy") {
+                if let Some(s) = an.get("anisotropyStrength").and_then(|v| v.as_f32()) { pbr.specular_anisotropy = s; }
+                if let Some(r) = an.get("anisotropyRotation").and_then(|v| v.as_f32()) { pbr.specular_rotation = r / std::f32::consts::TAU; }
+            }
+            if let Some(ir) = ext.get("KHR_materials_iridescence") {
+                if let Some(f) = ir.get("iridescenceFactor").and_then(|v| v.as_f32()) { pbr.thin_film_weight = f; }
+                if let Some(ior) = ir.get("iridescenceIor").and_then(|v| v.as_f32()) { pbr.thin_film_ior = ior; }
+                if let Some(th) = ir.get("iridescenceThicknessMaximum").and_then(|v| v.as_f32()) { pbr.thin_film_thickness_nm = th; }
+            }
+            if ext.get("KHR_materials_unlit").is_some() { pbr.flags |= LOBE_UNLIT; }
+        }
+
+        let mut mat = Material::from_pbr(if mname.is_empty() { format!("mat_{mi}") } else { mname }, pbr);
+        mat.textures = mtex;
+        mat_map.push(scene.add_material(mat));
+    }
+
+    // Helper to read typed accessor slices from `buffers[bv.buffer]`
+    let read_accessor_f32 = |acc_idx: usize, comps: usize| -> Vec<f32> {
+        let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
+        let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
+        let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
+        let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
+        let bin_slice = buffers.get(buf_i).copied().unwrap_or(&[]);
+        let bv_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(comps * 4);
+        let base = bv_off + acc_off;
+        let mut out = Vec::with_capacity(count * comps);
+        for k in 0..count {
+            let p = base + k * stride;
+            if p + comps * 4 > bin_slice.len() { break; }
+            for c in 0..comps {
+                let o = p + c * 4;
+                out.push(f32::from_le_bytes([bin_slice[o], bin_slice[o + 1], bin_slice[o + 2], bin_slice[o + 3]]));
+            }
+        }
+        out
+    };
+
+    let read_indices = |acc_idx: usize| -> Vec<u32> {
+        let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
+        let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        let comp_type = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5125);
+        let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
+        let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
+        let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
+        let bin_slice = buffers.get(buf_i).copied().unwrap_or(&[]);
+        let base = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0)
+            + acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        match comp_type {
+            5121 => { // u8
+                for k in 0..count { if base + k < bin_slice.len() { out.push(bin_slice[base + k] as u32); } }
+            }
+            5123 => { // u16
+                for k in 0..count {
+                    let o = base + k * 2;
+                    if o + 2 <= bin_slice.len() {
+                        out.push(u16::from_le_bytes([bin_slice[o], bin_slice[o + 1]]) as u32);
+                    }
+                }
+            }
+            _ => { // u32 (5125)
+                for k in 0..count {
+                    let o = base + k * 4;
+                    if o + 4 <= bin_slice.len() {
+                        out.push(u32::from_le_bytes([bin_slice[o], bin_slice[o + 1], bin_slice[o + 2], bin_slice[o + 3]]));
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // 3. Parse meshes
+    let meshes_j = root.get("meshes").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let mut mesh_scene_ids: Vec<(usize, String)> = Vec::with_capacity(meshes_j.len());
+    for (mi, mj) in meshes_j.iter().enumerate() {
+        let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut mesh = Mesh { name: if mname.is_empty() { format!("{alias}_{mi}") } else { mname.clone() }, ..Mesh::default() };
+
+        for prim in mj.get("primitives").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+            let Some(attrs) = prim.get("attributes") else { continue };
+            let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_usize()) else { continue };
+            let pos_raw = read_accessor_f32(pos_acc, 3);
+            let v_count = pos_raw.len() / 3;
+            if v_count == 0 { continue; }
+            let nrm_raw = attrs.get("NORMAL").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 3)).unwrap_or_default();
+            let uv_raw = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 2)).unwrap_or_default();
+            let tan_raw = attrs.get("TANGENT").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 4)).unwrap_or_default();
+
+            let base_v = mesh.positions.len() as u32;
+            for v in 0..v_count {
+                mesh.positions.push(Vec3::new(pos_raw[v * 3], pos_raw[v * 3 + 1], pos_raw[v * 3 + 2]));
+                if nrm_raw.len() >= (v + 1) * 3 {
+                    mesh.normals.push(Vec3::new(nrm_raw[v * 3], nrm_raw[v * 3 + 1], nrm_raw[v * 3 + 2]).normalize());
+                } else {
+                    mesh.normals.push(Vec3::Y);
+                }
+                if uv_raw.len() >= (v + 1) * 2 {
+                    mesh.uvs.push(Vec2::new(uv_raw[v * 2], uv_raw[v * 2 + 1]));
+                } else {
+                    mesh.uvs.push(Vec2::ZERO);
+                }
+                if tan_raw.len() >= (v + 1) * 4 {
+                    mesh.tangents.push([tan_raw[v * 4], tan_raw[v * 4 + 1], tan_raw[v * 4 + 2], tan_raw[v * 4 + 3]]);
+                }
+            }
+
+            let mat_idx = prim.get("material")
+                .and_then(|v| v.as_usize())
+                .and_then(|i| mat_map.get(i).copied())
+                .unwrap_or(0);
+
+            let idx_raw = if let Some(ia) = prim.get("indices").and_then(|v| v.as_usize()) {
+                read_indices(ia)
+            } else {
+                (0..v_count as u32).collect()
+            };
+            for tri in idx_raw.chunks_exact(3) {
+                mesh.indices.push([base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
+                mesh.tri_materials.push(mat_idx);
+            }
+        }
+        // Only keep normals if actually present in glTF
+        if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
+        if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
+        let s_idx = scene.add_mesh(mesh);
+        mesh_scene_ids.push((s_idx, mname));
+    }
+
+    // 4. Traverse glTF node hierarchy applying Y-up -> Z-up root transform
+    let nodes = root.get("nodes").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let cameras_j = root.get("cameras").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let khr_lights = root.get("extensions")
+        .and_then(|e| e.get("KHR_lights_punctual"))
+        .and_then(|kl| kl.get("lights"))
+        .and_then(|l| l.as_arr())
+        .unwrap_or(&[]);
+
+    let mut has_parent = vec![false; nodes.len()];
+    for n in nodes {
+        for ch in n.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+            if let Some(ci) = ch.as_usize() {
+                if ci < has_parent.len() { has_parent[ci] = true; }
+            }
+        }
+    }
+
+    let mut created_objs = Vec::new();
+    let yup_to_zup = Mat4::yup_to_zup();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_node(
+        ni: usize,
+        parent_m: Mat4,
+        nodes: &[JVal],
+        mesh_ids: &[(usize, String)],
+        cameras_j: &[JVal],
+        khr_lights: &[JVal],
+        alias: &str,
+        scene: &mut Scene,
+        out_objs: &mut Vec<usize>,
+    ) {
+        let Some(node) = nodes.get(ni) else { return };
+        let local_m = parse_gltf_node_matrix(node);
+        let world_m = parent_m * local_m;
+        let node_name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
+
+        if let Some(mi) = node.get("mesh").and_then(|v| v.as_usize()) {
+            if let Some(&(s_mesh, ref mname)) = mesh_ids.get(mi) {
+                let obj_name = if !node_name.is_empty() {
+                    node_name.to_string()
+                } else if !mname.is_empty() {
+                    mname.clone()
+                } else if out_objs.is_empty() {
+                    alias.to_string()
+                } else {
+                    format!("{alias}_{mi}")
+                };
+                let mut obj = SceneObject::new(0, &obj_name, s_mesh);
+                obj.set_transform(world_m);
+                obj.is_collision_hull = is_collision_hull_name(&obj_name) || is_collision_hull_name(mname);
+                obj.lod_level = detect_lod_level(&obj_name).max(detect_lod_level(mname));
+                obj.is_hero = !obj.is_collision_hull && obj.lod_level == 0;
+                out_objs.push(scene.add_object(obj));
+            }
+        }
+
+        // Embedded glTF camera (first camera node becomes the active scene camera)
+        if !scene.camera_from_asset {
+            if let Some(ci) = node.get("camera").and_then(|v| v.as_usize()) {
+                if let Some(cj) = cameras_j.get(ci) {
+                    let pos = world_m.transform_point(Vec3::ZERO);
+                    let fwd = world_m.transform_vector(Vec3::new(0.0, 0.0, -1.0)).normalize();
+                    let up = world_m.transform_vector(Vec3::new(0.0, 1.0, 0.0)).normalize();
+                    scene.camera.pos = pos;
+                    scene.camera.target = pos + fwd * 5.0;
+                    scene.camera.up = if up.len_sq() > 1e-4 { up } else { Vec3::Z };
+                    let ctype = cj.get("type").and_then(|v| v.as_str()).unwrap_or("perspective");
+                    if ctype == "orthographic" {
+                        if let Some(o) = cj.get("orthographic") {
+                            let xmag = o.get("xmag").and_then(|v| v.as_f32()).unwrap_or(1.0);
+                            scene.camera.projection = CameraProjection::Orthographic { ortho_scale: (xmag * 2.0).max(0.01) };
+                            scene.camera.z_near = o.get("znear").and_then(|v| v.as_f32()).unwrap_or(0.01).max(1e-4);
+                            scene.camera.z_far = o.get("zfar").and_then(|v| v.as_f32()).unwrap_or(1000.0).max(scene.camera.z_near + 1.0);
+                        }
+                    } else if let Some(p) = cj.get("perspective") {
+                        scene.camera.projection = CameraProjection::Perspective;
+                        if let Some(yfov) = p.get("yfov").and_then(|v| v.as_f32()) {
+                            scene.camera.fov_y_deg = yfov.to_degrees().clamp(5.0, 150.0);
+                        }
+                        scene.camera.z_near = p.get("znear").and_then(|v| v.as_f32()).unwrap_or(0.01).max(1e-4);
+                        scene.camera.z_far = p.get("zfar").and_then(|v| v.as_f32()).unwrap_or(1000.0).max(scene.camera.z_near + 1.0);
+                    }
+                    scene.camera_from_asset = true;
+                }
+            }
+        }
+
+        // KHR_lights_punctual (directional, point, spot)
+        if let Some(li) = node.get("extensions").and_then(|e| e.get("KHR_lights_punctual")).and_then(|l| l.get("light")).and_then(|v| v.as_usize()) {
+            if let Some(lj) = khr_lights.get(li) {
+                let col = lj.get("color").and_then(|v| v.as_vec3()).map(Vec3::from_array).unwrap_or(Vec3::ONE);
+                let intensity = lj.get("intensity").and_then(|v| v.as_f32()).unwrap_or(100.0);
+                let ltype = lj.get("type").and_then(|v| v.as_str()).unwrap_or("point");
+                let pos = world_m.transform_point(Vec3::ZERO);
+                let dir = world_m.transform_vector(Vec3::new(0.0, 0.0, -1.0)).normalize();
+                let lname = lj.get("name").and_then(|v| v.as_str()).unwrap_or("gltf_light");
+                match ltype {
+                    "directional" => scene.lights.push(Light::sun(lname, -dir, col, intensity, 0.53)),
+                    "spot" => {
+                        let spot = lj.get("spot");
+                        let inner = spot.and_then(|s| s.get("innerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(0.0);
+                        let outer = spot.and_then(|s| s.get("outerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(0.7854);
+                        let blend = if outer > 1e-4 { (1.0 - inner / outer).clamp(0.0, 1.0) } else { 0.15 };
+                        scene.lights.push(Light::spot(lname, pos, dir, col, intensity, outer * 2.0, blend, 0.05));
+                    }
+                    _ => scene.lights.push(Light::point(lname, pos, col, intensity, 0.05)),
+                }
+            }
+        }
+
+        for ch in node.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+            if let Some(ci) = ch.as_usize() {
+                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs);
+            }
+        }
+    }
+
+    if nodes.is_empty() {
+        for (mi, &(s_mesh, ref mname)) in mesh_scene_ids.iter().enumerate() {
+            let name = if !mname.is_empty() { mname.clone() } else if mi == 0 { alias.to_string() } else { format!("{alias}_{mi}") };
+            let mut obj = SceneObject::new(0, &name, s_mesh);
+            obj.set_transform(yup_to_zup);
+            obj.is_collision_hull = is_collision_hull_name(&name);
+            obj.lod_level = detect_lod_level(&name);
+            obj.is_hero = !obj.is_collision_hull && obj.lod_level == 0;
+            created_objs.push(scene.add_object(obj));
+        }
+    } else {
+        for ni in 0..nodes.len() {
+            if !has_parent[ni] {
+                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
+            }
+        }
+    }
+
+    Ok(created_objs)
+}
+
+fn parse_uv_transform(tt: &JVal) -> UvTransform {
+    let mut uv = UvTransform::default();
+    if let Some(o) = tt.get("offset").and_then(|v| v.as_arr()) {
+        if o.len() >= 2 { uv.offset = [o[0].as_f32().unwrap_or(0.0), o[1].as_f32().unwrap_or(0.0)]; }
+    }
+    if let Some(s) = tt.get("scale").and_then(|v| v.as_arr()) {
+        if s.len() >= 2 { uv.scale = [s[0].as_f32().unwrap_or(1.0), s[1].as_f32().unwrap_or(1.0)]; }
+    }
+    if let Some(r) = tt.get("rotation").and_then(|v| v.as_f32()) { uv.rotation = r; }
+    uv
+}
+
+fn parse_gltf_node_matrix(node: &JVal) -> Mat4 {
+    if let Some(m) = node.get("matrix").and_then(|v| v.as_arr()) {
+        if m.len() == 16 {
+            let mut cols = [[0.0f32; 4]; 4];
+            for c in 0..4 {
+                for r in 0..4 {
+                    cols[c][r] = m[c * 4 + r].as_f32().unwrap_or(if c == r { 1.0 } else { 0.0 });
+                }
+            }
+            return Mat4 { cols };
+        }
+    }
+    let t = node.get("translation").and_then(|v| v.as_vec3()).map(Vec3::from_array).unwrap_or(Vec3::ZERO);
+    let r = node.get("rotation").and_then(|v| v.as_arr()).and_then(|a| {
+        if a.len() == 4 { Some([a[0].as_f32()?, a[1].as_f32()?, a[2].as_f32()?, a[3].as_f32()?]) } else { None }
+    }).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let s = node.get("scale").and_then(|v| v.as_vec3()).map(Vec3::from_array).unwrap_or(Vec3::ONE);
+    Mat4::from_translation(t) * Mat4::from_quat(r) * Mat4::from_scale(s)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Wavefront `.obj` Loader
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub fn load_obj(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "obj: invalid utf8")?;
+    let mut raw_v = Vec::<Vec3>::new();
+    let mut raw_vn = Vec::<Vec3>::new();
+    let mut raw_vt = Vec::<Vec2>::new();
+    let mut mesh = Mesh { name: alias.into(), ..Mesh::default() };
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let mut it = line.split_whitespace();
+        let Some(cmd) = it.next() else { continue };
+        match cmd {
+            "v" => {
+                let x: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let y: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let z: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                raw_v.push(Vec3::new(x, y, z));
+            }
+            "vn" => {
+                let x: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let y: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let z: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+                raw_vn.push(Vec3::new(x, y, z).normalize());
+            }
+            "vt" => {
+                let u: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let v: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                raw_vt.push(Vec2::new(u, v));
+            }
+            "f" => {
+                let mut face_verts = Vec::new();
+                for tok in it {
+                    let parts: Vec<&str> = tok.split('/').collect();
+                    let vi = parse_obj_idx(parts[0], raw_v.len());
+                    let Some(vi) = vi else { continue };
+                    let ti = parts.get(1).and_then(|s| parse_obj_idx(s, raw_vt.len()));
+                    let ni = parts.get(2).and_then(|s| parse_obj_idx(s, raw_vn.len()));
+                    let out_i = mesh.positions.len() as u32;
+                    mesh.positions.push(raw_v[vi]);
+                    if let Some(ni) = ni { mesh.normals.push(raw_vn[ni]); }
+                    if let Some(ti) = ti { mesh.uvs.push(raw_vt[ti]); }
+                    face_verts.push(out_i);
+                }
+                for k in 1..face_verts.len().saturating_sub(1) {
+                    mesh.indices.push([face_verts[0], face_verts[k], face_verts[k + 1]]);
+                    mesh.tri_materials.push(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    if mesh.positions.is_empty() { return Err("obj: no vertices found".into()); }
+    if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
+    if mesh.uvs.len() != mesh.positions.len() { mesh.uvs.clear(); }
+    let m_idx = scene.add_mesh(mesh);
+    let obj = SceneObject::new(0, alias, m_idx);
+    Ok(vec![scene.add_object(obj)])
+}
+
+fn parse_obj_idx(s: &str, len: usize) -> Option<usize> {
+    if s.is_empty() { return None; }
+    let i: isize = s.parse().ok()?;
+    let idx = if i < 0 { (len as isize + i) as usize } else { (i - 1) as usize };
+    if idx < len { Some(idx) } else { None }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Binary & ASCII `.stl` Loader
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub fn load_stl(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    let mut mesh = Mesh { name: alias.into(), ..Mesh::default() };
+    let is_binary = bytes.len() >= 84 && {
+        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        84 + count * 50 == bytes.len()
+    };
+
+    if is_binary {
+        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        mesh.positions.reserve(count * 3);
+        mesh.normals.reserve(count * 3);
+        mesh.indices.reserve(count);
+        for t in 0..count {
+            let o = 84 + t * 50;
+            let rd = |off: usize| f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            let v0 = Vec3::new(rd(o + 12), rd(o + 16), rd(o + 20));
+            let v1 = Vec3::new(rd(o + 24), rd(o + 28), rd(o + 32));
+            let v2 = Vec3::new(rd(o + 36), rd(o + 40), rd(o + 44));
+            let fn_ = (v1 - v0).cross(v2 - v0).normalize();
+            let base = mesh.positions.len() as u32;
+            mesh.positions.extend_from_slice(&[v0, v1, v2]);
+            mesh.normals.extend_from_slice(&[fn_, fn_, fn_]);
+            mesh.indices.push([base, base + 1, base + 2]);
+            mesh.tri_materials.push(0);
+        }
+    } else {
+        let text = std::str::from_utf8(bytes).map_err(|_| "stl: invalid ascii utf8")?;
+        let mut tri_v = Vec::with_capacity(3);
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("vertex ") {
+                let mut it = rest.split_whitespace();
+                let x: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let y: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let z: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                tri_v.push(Vec3::new(x, y, z));
+                if tri_v.len() == 3 {
+                    let fn_ = (tri_v[1] - tri_v[0]).cross(tri_v[2] - tri_v[0]).normalize();
+                    let base = mesh.positions.len() as u32;
+                    mesh.positions.extend_from_slice(&tri_v);
+                    mesh.normals.extend_from_slice(&[fn_, fn_, fn_]);
+                    mesh.indices.push([base, base + 1, base + 2]);
+                    mesh.tri_materials.push(0);
+                    tri_v.clear();
+                }
+            }
+        }
+    }
+    if mesh.indices.is_empty() { return Err("stl: no triangles found".into()); }
+    let m_idx = scene.add_mesh(mesh);
+    Ok(vec![scene.add_object(SceneObject::new(0, alias, m_idx))])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Minimal OpenUSD (`.usda`) ASCII Loader (supports Hullyeah `.usda` exports!)
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub fn load_usda(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "usda: invalid utf8")?;
+    let y_up = text.contains("upAxis = \"Y\"");
+    let mut created = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = text[search_from..].find("def Mesh \"") {
+        let start = search_from + rel + 10;
+        let Some(end_q) = text[start..].find('"') else { break };
+        let mesh_name = &text[start..start + end_q];
+        let body_start = start + end_q;
+        let Some(brace_open) = text[body_start..].find('{') else { break };
+        let block_start = body_start + brace_open + 1;
+        // Find matching closing brace
+        let mut depth = 1i32;
+        let mut block_end = block_start;
+        for (off, ch) in text[block_start..].char_indices() {
+            if ch == '{' { depth += 1; }
+            else if ch == '}' {
+                depth -= 1;
+                if depth == 0 { block_end = block_start + off; break; }
+            }
+        }
+        let block = &text[block_start..block_end];
+        search_from = block_end + 1;
+
+        let points = parse_usda_vec3_array(block, "points = [");
+        let counts = parse_usda_u32_array(block, "faceVertexCounts = [");
+        let f_idx = parse_usda_u32_array(block, "faceVertexIndices = [");
+        if points.is_empty() || f_idx.is_empty() { continue; }
+
+        let mut mesh = Mesh {
+            name: if mesh_name.is_empty() { alias.into() } else { mesh_name.into() },
+            positions: points,
+            ..Mesh::default()
+        };
+        let mut cursor = 0usize;
+        for &c in &counts {
+            let c = c as usize;
+            if cursor + c > f_idx.len() { break; }
+            for k in 1..c.saturating_sub(1) {
+                mesh.indices.push([f_idx[cursor], f_idx[cursor + k], f_idx[cursor + k + 1]]);
+                mesh.tri_materials.push(0);
+            }
+            cursor += c;
+        }
+        let m_idx = scene.add_mesh(mesh);
+        let mut obj = SceneObject::new(0, mesh_name, m_idx);
+        if y_up { obj.set_transform(Mat4::yup_to_zup()); }
+        obj.is_collision_hull = is_collision_hull_name(mesh_name) || block.contains("CollisionAPI");
+        obj.lod_level = detect_lod_level(mesh_name);
+        obj.is_hero = !obj.is_collision_hull && obj.lod_level == 0;
+        created.push(scene.add_object(obj));
+    }
+
+    if created.is_empty() {
+        return Err("usda: no `def Mesh` prims found".into());
+    }
+    Ok(created)
+}
+
+fn parse_usda_vec3_array(block: &str, marker: &str) -> Vec<Vec3> {
+    let Some(s) = block.find(marker) else { return Vec::new() };
+    let rest = &block[s + marker.len()..];
+    let Some(e) = rest.find(']') else { return Vec::new() };
+    let inner = &rest[..e];
+    let mut out = Vec::new();
+    let mut cur = inner;
+    while let Some(o) = cur.find('(') {
+        let after = &cur[o + 1..];
+        let Some(c) = after.find(')') else { break };
+        let nums: Vec<f32> = after[..c].split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if nums.len() >= 3 { out.push(Vec3::new(nums[0], nums[1], nums[2])); }
+        cur = &after[c + 1..];
+    }
+    out
+}
+
+fn parse_usda_u32_array(block: &str, marker: &str) -> Vec<u32> {
+    let Some(s) = block.find(marker) else { return Vec::new() };
+    let rest = &block[s + marker.len()..];
+    let Some(e) = rest.find(']') else { return Vec::new() };
+    rest[..e].split(',').filter_map(|p| p.trim().parse().ok()).collect()
+}

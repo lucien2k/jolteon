@@ -1,0 +1,9 @@
+[package]
+name = "jolteon-bvh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency 16-bin SAH BVH2 + Karras-Aila pre-splits -> BVH4+WiVe + Woop watertight Tri4SoA + 4-wide SIMD."
+
+[dependencies]
+jolteon-ir = { path = "../jolteon-ir" }

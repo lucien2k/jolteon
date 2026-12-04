@@ -1,0 +1,6 @@
+[package]
+name = "jolteon-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #[repr(C)] Scene IR, math, OpenPBR v1.1.2 material & SVM bytecode definitions for Jolteon."

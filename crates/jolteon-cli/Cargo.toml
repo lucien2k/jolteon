@@ -1,0 +1,25 @@
+[package]
+name = "jolteon-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native CLI, <800-token 4-tool MCP server, and --eval-blender bridge for Jolteon."
+
+[[bin]]
+name = "jolteon"
+path = "src/main.rs"
+
+[[bin]]
+name = "jolteon-mcp"
+path = "src/mcp.rs"
+
+[features]
+default = []
+gpu = ["dep:jolteon-gpu"]
+
+[dependencies]
+jolteon-ir = { path = "../jolteon-ir" }
+jolteon-bvh = { path = "../jolteon-bvh" }
+jolteon-cpu = { path = "../jolteon-cpu" }
+jolteon-dsl = { path = "../jolteon-dsl" }
+jolteon-gpu = { path = "../jolteon-gpu", optional = true }

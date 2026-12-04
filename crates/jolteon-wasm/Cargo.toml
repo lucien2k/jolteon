@@ -1,0 +1,14 @@
+[package]
+name = "jolteon-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-import WebAssembly C-ABI bridge for Jolteon (Node, Deno, Bun, Workers, browsers)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jolteon-ir = { path = "../jolteon-ir" }
+jolteon-cpu = { path = "../jolteon-cpu" }
+jolteon-dsl = { path = "../jolteon-dsl" }

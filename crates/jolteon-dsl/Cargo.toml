@@ -1,0 +1,11 @@
+[package]
+name = "jolteon-dsl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Declarative Jolteon-Pipe DSL, GBNF grammar, and O(1) CoW transactional Session."
+
+[dependencies]
+jolteon-ir = { path = "../jolteon-ir" }
+jolteon-bvh = { path = "../jolteon-bvh" }
+jolteon-cpu = { path = "../jolteon-cpu" }
