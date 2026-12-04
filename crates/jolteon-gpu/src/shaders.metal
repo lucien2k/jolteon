@@ -1710,7 +1710,35 @@ kernel void kernel_tonemap_cas_sr(
     dst_rgba[gid.y * dw + gid.x] = uchar4(uchar(q.x), uchar(q.y), uchar(q.z), 255u);
 }
 
-// ── KERNELS 6–9: MetalRR v6 Ray Reconstruction (`1,416 B` KPCN + `65,536`-slot SHaRC + Split Diff/Spec) ──
+// ── KERNELS 6–9: MetalRR v7 Ray Reconstruction (`7,080 B` 5-Bank Multi-Scale Diffuse + Specular KPCN + `65,536`-slot SHaRC) ──
+inline void eval_kpcn_mlp(
+    constant KPCNWeights& W,
+    half4 x0, half4 x1, half4 x2, half4 x3,
+    thread float outF[12]
+) {
+    half4 h[6];
+    for (int g = 0; g < 6; ++g) {
+        int r = g * 4;
+        half4 acc;
+        acc.x = dot(W.W1[r+0][0], x0) + dot(W.W1[r+0][1], x1) + dot(W.W1[r+0][2], x2) + dot(W.W1[r+0][3], x3);
+        acc.y = dot(W.W1[r+1][0], x0) + dot(W.W1[r+1][1], x1) + dot(W.W1[r+1][2], x2) + dot(W.W1[r+1][3], x3);
+        acc.z = dot(W.W1[r+2][0], x0) + dot(W.W1[r+2][1], x1) + dot(W.W1[r+2][2], x2) + dot(W.W1[r+2][3], x3);
+        acc.w = dot(W.W1[r+3][0], x0) + dot(W.W1[r+3][1], x1) + dot(W.W1[r+3][2], x2) + dot(W.W1[r+3][3], x3);
+        h[g] = sr_silu4(acc + W.B1[g]);
+    }
+    for (int g = 0; g < 3; ++g) {
+        int r = g * 4;
+        half4 acc;
+        acc.x = dot(W.W2[r+0][0], h[0]) + dot(W.W2[r+0][1], h[1]) + dot(W.W2[r+0][2], h[2]) + dot(W.W2[r+0][3], h[3]) + dot(W.W2[r+0][4], h[4]) + dot(W.W2[r+0][5], h[5]);
+        acc.y = dot(W.W2[r+1][0], h[0]) + dot(W.W2[r+1][1], h[1]) + dot(W.W2[r+1][2], h[2]) + dot(W.W2[r+1][3], h[3]) + dot(W.W2[r+1][4], h[4]) + dot(W.W2[r+1][5], h[5]);
+        acc.z = dot(W.W2[r+2][0], h[0]) + dot(W.W2[r+2][1], h[1]) + dot(W.W2[r+2][2], h[2]) + dot(W.W2[r+2][3], h[3]) + dot(W.W2[r+2][4], h[4]) + dot(W.W2[r+2][5], h[5]);
+        acc.w = dot(W.W2[r+3][0], h[0]) + dot(W.W2[r+3][1], h[1]) + dot(W.W2[r+3][2], h[2]) + dot(W.W2[r+3][3], h[3]) + dot(W.W2[r+3][4], h[4]) + dot(W.W2[r+3][5], h[5]);
+        acc += W.B2[g];
+        outF[r+0] = float(acc.x); outF[r+1] = float(acc.y);
+        outF[r+2] = float(acc.z); outF[r+3] = float(acc.w);
+    }
+}
+
 kernel void kernel_rr_sharc_pre(
     constant GpuNeuralParams& u [[buffer(0)]],
     device half4* world_hash [[buffer(1)]],
@@ -1777,7 +1805,7 @@ kernel void kernel_rr_sharc_pre(
 
 kernel void kernel_rr_kpcn_diffuse(
     constant GpuNeuralParams& u [[buffer(0)]],
-    constant KPCNWeights& W [[buffer(1)]],
+    constant KPCNWeights* W [[buffer(1)]],
     device const GpuPixelOut* curr_po [[buffer(2)]],
     device const half4* in_irrad [[buffer(3)]],
     device half4* out_irrad [[buffer(4)]],
@@ -1788,6 +1816,7 @@ kernel void kernel_rr_kpcn_diffuse(
     uint idx = gid.y * w + gid.x;
 
     int stepSize = max(int(u.jit_flags.w + 0.5f), 1);
+    int passIdx = (stepSize <= 1) ? 0 : ((stepSize <= 2) ? 1 : 2);
     float4 c0Full = float4(in_irrad[idx]);
     float3 c0 = c0Full.rgb;
     float histN = c0Full.a;
@@ -1805,13 +1834,11 @@ kernel void kernel_rr_kpcn_diffuse(
     int2 base = int2(gid);
     int2 mx = int2(int(w) - 1, int(h) - 1);
     float3 tapYcc[9];
-    float tapLumW[9], tapChrW[9];
+    float tapGeo[9], tapDLum[9];
     float3 m1Log = float3(0.0f), m2Log = float3(0.0f);
 
     float3 c0Ycc = rgb_to_ycocg(c0);
     float l0 = c0Ycc.x;
-    float sigmaLum = max(1.85f * sqrt(var0), 0.09f);
-    float sigmaChr = sigmaLum * 2.3f; // Livingstone 2.3x wider chroma bandwidth
 
     int k = 0;
     for (int dy = -1; dy <= 1; ++dy) {
@@ -1828,15 +1855,10 @@ kernel void kernel_rr_kpcn_diffuse(
             float wD = exp(-abs(d0 - d1) / max(0.06f * d0 * float(stepSize), 0.015f));
             float wN = pow(max(dot(n0, n1), 0.0f), 32.0f);
             float wId = (oid0 == oid1) ? 1.0f : 0.15f;
-            float wGeo = (dx == 0 && dy == 0) ? 1.0f : max(wD * wN * wId, 1e-4f);
-
-            float dLum = abs(l0 - ycc1.x);
-            float wL = (dx == 0 && dy == 0) ? 1.0f : exp(-dLum / sigmaLum);
-            float wC = (dx == 0 && dy == 0) ? 1.0f : exp(-dLum / sigmaChr);
 
             tapYcc[k] = ycc1;
-            tapLumW[k] = wGeo * wL;
-            tapChrW[k] = wGeo * wC;
+            tapGeo[k] = (dx == 0 && dy == 0) ? 1.0f : max(wD * wN * wId, 1e-4f);
+            tapDLum[k] = (dx == 0 && dy == 0) ? 0.0f : abs(l0 - ycc1.x);
             float3 lv = safe_log_hdr(c1);
             m1Log += lv; m2Log += lv * lv;
             k++;
@@ -1845,58 +1867,34 @@ kernel void kernel_rr_kpcn_diffuse(
     m1Log /= 9.0f;
     float3 sdLog = sqrt(max(m2Log / 9.0f - m1Log * m1Log, float3(0.0f)));
 
+    // Per-scale trained 16 -> 24 -> 12 half4 KPCN (banks 0, 1, 2 for step 1, 2, 4)
+    float3 lCurr = safe_log_hdr(c0);
+    half4 x0 = half4(half(lCurr.r), half(lCurr.g), half(lCurr.b), half(sqrt(var0)));
+    half4 x1 = half4(half(min(histN / 24.0f, 16.0f)), half(float(passIdx) * 0.5f), half(m1Log.r), half(m1Log.g));
+    half4 x2 = half4(half(m1Log.b), half(sdLog.r), half(sdLog.g), half(sdLog.b));
+    half4 x3 = half4(half(rough), 1.0h, half(min(d0 * 0.1f, 100.0f)), half(min(l0, 24.0f)));
+
+    float outF[12];
+    eval_kpcn_mlp(W[passIdx], x0, x1, x2, x3, outF);
+
+    float sigmaLum = max(1.85f * sqrt(var0), 0.09f) * exp(clamp(outF[9], -2.0f, 2.5f));
+    float sigmaChr = sigmaLum * 2.3f * exp(clamp(outF[10], -1.5f, 2.0f));
+    float geoPow = exp(clamp(outF[11], -1.5f, 1.5f));
+
+    float maxLogit = outF[0];
+    for (int i = 1; i < 9; ++i) maxLogit = max(maxLogit, outF[i]);
+
     float lumOut = 0.0f, lumWSum = 0.0f, chrWSum = 0.0f;
     float2 chrOut = float2(0.0f);
-
-    if (stepSize == 1) {
-        // Exact trained 16 -> 24 -> 12 half4 KPCN (`metal_rr_kpcn.bin`, 1,416 B)
-        float3 lCurr = safe_log_hdr(c0);
-        half4 x0 = half4(half(lCurr.r), half(lCurr.g), half(lCurr.b), half(sqrt(var0)));
-        half4 x1 = half4(half(histN / 24.0f), 0.0h, half(m1Log.r), half(m1Log.g));
-        half4 x2 = half4(half(m1Log.b), half(sdLog.r), half(sdLog.g), half(sdLog.b));
-        half4 x3 = half4(half(rough), 1.0h, half(d0 * 0.1f), half(l0));
-
-        half4 h[6];
-        for (int g = 0; g < 6; ++g) {
-            int r = g * 4;
-            half4 acc;
-            acc.x = dot(W.W1[r+0][0], x0) + dot(W.W1[r+0][1], x1) + dot(W.W1[r+0][2], x2) + dot(W.W1[r+0][3], x3);
-            acc.y = dot(W.W1[r+1][0], x0) + dot(W.W1[r+1][1], x1) + dot(W.W1[r+1][2], x2) + dot(W.W1[r+1][3], x3);
-            acc.z = dot(W.W1[r+2][0], x0) + dot(W.W1[r+2][1], x1) + dot(W.W1[r+2][2], x2) + dot(W.W1[r+2][3], x3);
-            acc.w = dot(W.W1[r+3][0], x0) + dot(W.W1[r+3][1], x1) + dot(W.W1[r+3][2], x2) + dot(W.W1[r+3][3], x3);
-            h[g] = sr_silu4(acc + W.B1[g]);
-        }
-
-        float outF[12];
-        for (int g = 0; g < 3; ++g) {
-            int r = g * 4;
-            half4 acc;
-            acc.x = dot(W.W2[r+0][0], h[0]) + dot(W.W2[r+0][1], h[1]) + dot(W.W2[r+0][2], h[2]) + dot(W.W2[r+0][3], h[3]) + dot(W.W2[r+0][4], h[4]) + dot(W.W2[r+0][5], h[5]);
-            acc.y = dot(W.W2[r+1][0], h[0]) + dot(W.W2[r+1][1], h[1]) + dot(W.W2[r+1][2], h[2]) + dot(W.W2[r+1][3], h[3]) + dot(W.W2[r+1][4], h[4]) + dot(W.W2[r+1][5], h[5]);
-            acc.z = dot(W.W2[r+2][0], h[0]) + dot(W.W2[r+2][1], h[1]) + dot(W.W2[r+2][2], h[2]) + dot(W.W2[r+2][3], h[3]) + dot(W.W2[r+2][4], h[4]) + dot(W.W2[r+2][5], h[5]);
-            acc.w = dot(W.W2[r+3][0], h[0]) + dot(W.W2[r+3][1], h[1]) + dot(W.W2[r+3][2], h[2]) + dot(W.W2[r+3][3], h[3]) + dot(W.W2[r+3][4], h[4]) + dot(W.W2[r+3][5], h[5]);
-            acc += W.B2[g];
-            outF[r+0] = float(acc.x); outF[r+1] = float(acc.y);
-            outF[r+2] = float(acc.z); outF[r+3] = float(acc.w);
-        }
-
-        float maxLogit = outF[0];
-        for (int i = 1; i < 9; ++i) maxLogit = max(maxLogit, outF[i]);
-        for (int i = 0; i < 9; ++i) {
-            float kPred = exp(clamp(outF[i] - maxLogit, -10.0f, 0.0f));
-            float wL = kPred * tapLumW[i];
-            float wC = kPred * tapChrW[i];
-            lumOut += tapYcc[i].x * wL;  lumWSum += wL;
-            chrOut += tapYcc[i].yz * wC; chrWSum += wC;
-        }
-    } else {
-        const float kw[9] = { 0.0625f, 0.125f, 0.0625f, 0.125f, 0.25f, 0.125f, 0.0625f, 0.125f, 0.0625f };
-        for (int i = 0; i < 9; ++i) {
-            float wL = kw[i] * tapLumW[i];
-            float wC = kw[i] * tapChrW[i];
-            lumOut += tapYcc[i].x * wL;  lumWSum += wL;
-            chrOut += tapYcc[i].yz * wC; chrWSum += wC;
-        }
+    for (int i = 0; i < 9; ++i) {
+        float kPred = exp(clamp(outF[i] - maxLogit, -10.0f, 0.0f));
+        float wG = (i == 4) ? 1.0f : pow(tapGeo[i], geoPow);
+        float wL = (i == 4) ? 1.0f : exp(-tapDLum[i] / sigmaLum);
+        float wC = (i == 4) ? 1.0f : exp(-tapDLum[i] / sigmaChr);
+        float wl = kPred * wG * wL;
+        float wc = kPred * wG * wC;
+        lumOut += tapYcc[i].x * wl;  lumWSum += wl;
+        chrOut += tapYcc[i].yz * wc; chrWSum += wc;
     }
 
     float3 filtered = max(ycocg_to_rgb(float3(lumOut / max(lumWSum, 1e-5f), chrOut / max(chrWSum, 1e-5f))), float3(0.0f));
@@ -1905,9 +1903,10 @@ kernel void kernel_rr_kpcn_diffuse(
 
 kernel void kernel_rr_spec_filter(
     constant GpuNeuralParams& u [[buffer(0)]],
-    device const GpuPixelOut* curr_po [[buffer(1)]],
-    device const half4* in_spec [[buffer(2)]],
-    device half4* out_spec [[buffer(3)]],
+    constant KPCNWeights* W [[buffer(1)]],
+    device const GpuPixelOut* curr_po [[buffer(2)]],
+    device const half4* in_spec [[buffer(3)]],
+    device half4* out_spec [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint w = u.dims.x, h = u.dims.y;
@@ -1921,6 +1920,7 @@ kernel void kernel_rr_spec_filter(
     float d0 = min(po0.normal_depth.w, 1e6f);
     float rough = clamp(po0.albedo_rough.w, 0.0f, 1.0f);
     int stepSize = max(int(u.jit_flags.w + 0.5f), 1);
+    int passIdx = (stepSize <= 1) ? 3 : 4;
 
     // Keep mirrors razor-sharp!
     if (d0 >= 1e5f || rough < 0.08f) {
@@ -1931,15 +1931,17 @@ kernel void kernel_rr_spec_filter(
     float3 n0 = normalize(po0.normal_depth.xyz + float3(1e-5f));
     float var0 = max(po0.meta.x, 0.002f);
     float physFoot = clamp(rough * rough * (0.45f + 0.55f * min(hitDist, 4.0f)), 0.05f, 1.0f);
-    float sigmaL = max(1.5f * sqrt(var0) * (0.6f + 1.2f * physFoot), 0.08f);
+    float baseSigmaL = max(1.5f * sqrt(var0) * (0.6f + 1.2f * physFoot), 0.08f);
     float nPow = mix(96.0f, 20.0f, rough);
+    float l0 = luma(c0);
 
     int2 base = int2(gid);
     int2 mx = int2(int(w) - 1, int(h) - 1);
-    float3 sum = float3(0.0f);
-    float wsum = 0.0f;
-    float l0 = luma(c0);
+    float3 tapYcc[9];
+    float tapGeo[9], tapDLum[9];
+    float3 m1Log = float3(0.0f), m2Log = float3(0.0f);
 
+    int k = 0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             int2 p = clamp(base + int2(dx, dy) * stepSize, int2(0), mx);
@@ -1952,13 +1954,49 @@ kernel void kernel_rr_spec_filter(
             float wD = exp(-abs(d0 - d1) / max(0.05f * d0 * float(stepSize), 0.015f));
             float wN = pow(max(dot(n0, n1), 0.0f), nPow);
             float wR = exp(-abs(rough - r1) / 0.12f);
-            float wL = (dx == 0 && dy == 0) ? 1.0f : exp(-abs(l0 - luma(s1)) / sigmaL);
-            float wt = ((dx == 0 && dy == 0) ? 1.0f : (0.5f * wD * wN * wR * wL));
-            sum += s1 * wt;
-            wsum += wt;
+            tapYcc[k] = rgb_to_ycocg(s1);
+            tapGeo[k] = (dx == 0 && dy == 0) ? 1.0f : max(wD * wN * wR, 1e-4f);
+            tapDLum[k] = (dx == 0 && dy == 0) ? 0.0f : abs(l0 - luma(s1));
+            float3 lv = safe_log_hdr(s1);
+            m1Log += lv; m2Log += lv * lv;
+            k++;
         }
     }
-    out_spec[idx] = half4(half3(clamp(sum / max(wsum, 1e-5f), 0.0f, 24.0f)), half(hitDist));
+    m1Log /= 9.0f;
+    float3 sdLog = sqrt(max(m2Log / 9.0f - m1Log * m1Log, float3(0.0f)));
+
+    // Per-scale trained 16 -> 24 -> 12 half4 Specular KPCN (banks 3, 4 for step 1, 2)
+    float3 lCurr = safe_log_hdr(c0);
+    half4 x0 = half4(half(lCurr.r), half(lCurr.g), half(lCurr.b), half(sqrt(var0)));
+    half4 x1 = half4(half(min(hitDist, 8.0f) * 0.125f), half(physFoot), half(m1Log.r), half(m1Log.g));
+    half4 x2 = half4(half(m1Log.b), half(sdLog.r), half(sdLog.g), half(sdLog.b));
+    half4 x3 = half4(half(rough), half(float(stepSize) * 0.5f), half(min(d0 * 0.1f, 100.0f)), half(min(l0, 24.0f)));
+
+    float outF[12];
+    eval_kpcn_mlp(W[passIdx], x0, x1, x2, x3, outF);
+
+    float sigmaL = baseSigmaL * exp(clamp(outF[9], -2.0f, 2.5f));
+    float geoPow = exp(clamp(outF[10], -1.5f, 1.5f));
+    float sigmaC = sigmaL * exp(clamp(outF[11], -1.5f, 2.5f));
+
+    float maxLogit = outF[0];
+    for (int i = 1; i < 9; ++i) maxLogit = max(maxLogit, outF[i]);
+
+    float lumOut = 0.0f, lumWSum = 0.0f, chrWSum = 0.0f;
+    float2 chrOut = float2(0.0f);
+    for (int i = 0; i < 9; ++i) {
+        float kPred = exp(clamp(outF[i] - maxLogit, -10.0f, 0.0f));
+        float wG = (i == 4) ? 1.0f : pow(tapGeo[i], geoPow);
+        float wL = (i == 4) ? 1.0f : exp(-tapDLum[i] / sigmaL);
+        float wC = (i == 4) ? 1.0f : exp(-tapDLum[i] / sigmaC);
+        float wl = kPred * wG * wL;
+        float wc = kPred * wG * wC;
+        lumOut += tapYcc[i].x * wl;  lumWSum += wl;
+        chrOut += tapYcc[i].yz * wc; chrWSum += wc;
+    }
+
+    float3 filtered = max(ycocg_to_rgb(float3(lumOut / max(lumWSum, 1e-5f), chrOut / max(chrWSum, 1e-5f))), float3(0.0f));
+    out_spec[idx] = half4(half3(clamp(filtered, 0.0f, 24.0f)), half(hitDist));
 }
 
 kernel void kernel_rr_remod(
