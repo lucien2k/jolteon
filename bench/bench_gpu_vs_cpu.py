@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head benchmark: Jolteon Tier 2 (Metal 3 HW-BVH + MetalSR v6 + MetalRR v6) vs Tier 1 CPU."""
+"""Head-to-head benchmark: Jolteon Tier 2 (Metal 3 HW-BVH + MetalSR v6 + MetalRR v7) vs Tier 1 CPU."""
 import os, re, subprocess, time, json
 
 BIN = "./target/release/jolteon"
@@ -79,6 +79,9 @@ results.append(run([BIN, "render", "bench/cc0_assets/Sponza.glb", "--mode", "rea
 results.append(run([BIN, "render", "bench/cc0_assets/Sponza.glb", "--mode", "realtime", "--res", "3840x2160", "--env", "clear_day_sky", "--az", "12", "--el", "16", "--fill", "0.95", "--turntable-bench", "8", "--backend", "gpu"], "Sponza RT 4K 1.0x GPU"))
 results.append(run([BIN, "render", "bench/cc0_assets/Sponza.glb", "--mode", "realtime", "--res", "3840x2160", "--rt-scale", "0.5", "--env", "clear_day_sky", "--az", "12", "--el", "16", "--fill", "0.95", "--turntable-bench", "8", "--backend", "gpu"], "Sponza RT 4K MetalSR 0.5x"))
 
+os.makedirs("bench/results", exist_ok=True)
+with open("bench/results/gpu_vs_cpu.json", "w") as f:
+    json.dump(results, f, indent=2)
 with open(f"{OUT}/results_v2.json", "w") as f:
     json.dump(results, f, indent=2)
-print(f"\nSaved {len(results)} benchmark rows to {OUT}/results_v2.json")
+print(f"\nSaved {len(results)} benchmark rows to bench/results/gpu_vs_cpu.json")

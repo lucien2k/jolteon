@@ -1,0 +1,223 @@
+{
+  "hardware": "Apple M1 (macOS arm64)",
+  "versions": {
+    "jolteon_bytes_gpu": 1199280,
+    "jolteon_bytes_mcp": 948896,
+    "jolteon_bytes_wasm": 490344,
+    "blender_version": "5.3.0",
+    "blender_app_mb": 953,
+    "chrome_app_mb": 1500,
+    "three_version": "0.187.0"
+  },
+  "runs": [
+    {
+      "engine": "Blender 5.3",
+      "task": "Studio EEVEE 1024",
+      "res": "1024x1024",
+      "rc": 0,
+      "wall_ms": 5308.4,
+      "render_ms": 2395.7,
+      "fps": null,
+      "peak_rss_mb": 401.0,
+      "note": "OK"
+    },
+    {
+      "engine": "Blender 5.3",
+      "task": "Studio Cycles CPU 32spp",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 5116.0,
+      "render_ms": 4056.0,
+      "fps": null,
+      "peak_rss_mb": 574.1,
+      "note": "OK"
+    },
+    {
+      "engine": "Blender 5.3",
+      "task": "ToyCar Cycles CPU 32spp",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 2886.6,
+      "render_ms": 1657.9,
+      "fps": null,
+      "peak_rss_mb": 752.1,
+      "note": "OK"
+    },
+    {
+      "engine": "Blender 5.3",
+      "task": "Sponza Cycles CPU 32spp",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 13617.1,
+      "render_ms": 11937.3,
+      "fps": null,
+      "peak_rss_mb": 896.1,
+      "note": "OK"
+    },
+    {
+      "engine": "Three.js WebGL2",
+      "task": "Studio Still 1024 (cold)",
+      "res": "1024x1024",
+      "rc": 0,
+      "wall_ms": 3314.9,
+      "render_ms": 1494.5,
+      "fps": 0.7,
+      "peak_rss_mb": 769.3,
+      "note": "gl=WebKit WebGL setup=27.4ms"
+    },
+    {
+      "engine": "Three.js WebGL2",
+      "task": "ToyCar RT 512 (24f)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 2127.4,
+      "render_ms": 0.22,
+      "fps": 4528.3,
+      "peak_rss_mb": 878.4,
+      "note": "gl=WebKit WebGL setup=49ms"
+    },
+    {
+      "engine": "Three.js WebGL2",
+      "task": "ToyCar RT 1080p (16f)",
+      "res": "1920x1080",
+      "rc": 0,
+      "wall_ms": 1381.8,
+      "render_ms": 0.29,
+      "fps": 3404.3,
+      "peak_rss_mb": 880,
+      "note": "gl=WebKit WebGL setup=53.7ms"
+    },
+    {
+      "engine": "Three.js WebGL2",
+      "task": "Sponza RT 512 (24f)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 2003.8,
+      "render_ms": 0.37,
+      "fps": 2727.3,
+      "peak_rss_mb": 1254.9,
+      "note": "gl=WebKit WebGL setup=194.6ms"
+    },
+    {
+      "engine": "Three.js WebGL2",
+      "task": "Sponza RT 1080p (16f)",
+      "res": "1920x1080",
+      "rc": 0,
+      "wall_ms": 1545.0,
+      "render_ms": 0.57,
+      "fps": 1739.1,
+      "peak_rss_mb": 1205,
+      "note": "gl=WebKit WebGL setup=197.5ms"
+    },
+    {
+      "engine": "Jolteon CPU",
+      "task": "Studio Fast 1024 (cold)",
+      "res": "1024x1024",
+      "rc": 0,
+      "wall_ms": 347.6,
+      "render_ms": 244.7,
+      "fps": 4.1,
+      "peak_rss_mb": 118.8,
+      "note": "strict=PASS"
+    },
+    {
+      "engine": "Jolteon CPU",
+      "task": "Studio PT 32spp (cold)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 2560.5,
+      "render_ms": 2527.2,
+      "fps": 0.4,
+      "peak_rss_mb": 35.2,
+      "note": ""
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "Studio PT 32spp (cold)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 725.1,
+      "render_ms": 619.7,
+      "fps": 1.6,
+      "peak_rss_mb": 51.5,
+      "note": "strict=PASS"
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "ToyCar PT 32spp (cold)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 406.6,
+      "render_ms": 251.0,
+      "fps": 4.0,
+      "peak_rss_mb": 178.4,
+      "note": "strict=PASS"
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "ToyCar RT 512 (24f)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 304.9,
+      "render_ms": 3.22,
+      "fps": 310.9,
+      "peak_rss_mb": 159.7,
+      "note": ""
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "ToyCar RT 1080p SR (16f)",
+      "res": "1920x1080",
+      "rc": 0,
+      "wall_ms": 415.1,
+      "render_ms": 12.09,
+      "fps": 82.7,
+      "peak_rss_mb": 200.5,
+      "note": ""
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "Sponza RT 512 (24f)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 820.2,
+      "render_ms": 3.62,
+      "fps": 276.2,
+      "peak_rss_mb": 435.4,
+      "note": ""
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "Sponza RT 1080p SR (16f)",
+      "res": "1920x1080",
+      "rc": 0,
+      "wall_ms": 948.4,
+      "render_ms": 13.13,
+      "fps": 76.2,
+      "peak_rss_mb": 431.7,
+      "note": ""
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "Sponza PT 8spp (cold)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 1641.6,
+      "render_ms": 1052.7,
+      "fps": 0.9,
+      "peak_rss_mb": 421.7,
+      "note": "strict=PASS"
+    },
+    {
+      "engine": "Jolteon Metal 3",
+      "task": "Sponza PT 32spp (cold)",
+      "res": "512x512",
+      "rc": 0,
+      "wall_ms": 4263.5,
+      "render_ms": 3682.8,
+      "fps": 0.3,
+      "peak_rss_mb": 436.5,
+      "note": "strict=PASS"
+    }
+  ]
+}

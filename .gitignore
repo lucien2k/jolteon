@@ -4,6 +4,7 @@
 /bench/cc0_assets
 /bench/golden_refs
 *.png
+!assets/*.png
 *.exr
 *.jscene
 .DS_Store

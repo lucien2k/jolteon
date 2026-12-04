@@ -1,0 +1,173 @@
+[
+  {
+    "label": "Studio PT 512 32spp GPU+RR",
+    "rc": 0,
+    "wall_s": 0.734,
+    "render_ms": 647.1,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [647.1ms metal(Apple M1+rr):pt 32spp] 512x512 hash=1c53c696c7908d82 strict=PASS"
+  },
+  {
+    "label": "Studio PT 512 32spp CPU",
+    "rc": 1,
+    "wall_s": 2.64,
+    "render_ms": 2615.2,
+    "fps": null,
+    "strict": "FAIL",
+    "line": "FAIL [2615.2ms cpu:pt 32spp] 512x512 hash=86e101142c8059b0 strict=FAIL"
+  },
+  {
+    "label": "WaterBottle PT 512 32spp GPU+RR",
+    "rc": 0,
+    "wall_s": 0.685,
+    "render_ms": 136.7,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [136.7ms metal(Apple M1+rr):pt 32spp] 512x512 hash=21b45e62b6feed57 strict=PASS"
+  },
+  {
+    "label": "ToyCar PT 512 8spp GPU+RR",
+    "rc": 0,
+    "wall_s": 0.344,
+    "render_ms": 153.8,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [153.8ms metal(Apple M1+rr):pt 8spp] 512x512 hash=d228f9a6fa363376 strict=PASS"
+  },
+  {
+    "label": "ToyCar PT 512 32spp GPU+RR",
+    "rc": 0,
+    "wall_s": 0.437,
+    "render_ms": 267.2,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [267.2ms metal(Apple M1+rr):pt 32spp] 512x512 hash=2f3551a46280c6ae strict=PASS"
+  },
+  {
+    "label": "ToyCar RT 512 1.0x GPU",
+    "rc": 0,
+    "wall_s": 0.316,
+    "render_ms": 3.23,
+    "fps": 309.2,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 512x512 frames=24 upload=66.0ms scale=1.00 cas=0.35 | mean=3.23ms (309.2 FPS) p95=3.41ms (293.5 FPS)"
+  },
+  {
+    "label": "ToyCar RT 1080p 1.0x GPU",
+    "rc": 0,
+    "wall_s": 0.465,
+    "render_ms": 15.28,
+    "fps": 65.4,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 1920x1080 frames=16 upload=67.3ms scale=1.00 cas=0.35 | mean=15.28ms (65.4 FPS) p95=15.65ms (63.9 FPS)"
+  },
+  {
+    "label": "ToyCar RT 1080p MetalSR 0.5x",
+    "rc": 0,
+    "wall_s": 0.549,
+    "render_ms": 11.8,
+    "fps": 84.7,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 1920x1080 frames=16 upload=65.0ms scale=0.50 cas=0.35 | mean=11.80ms (84.7 FPS) p95=11.69ms (85.5 FPS)"
+  },
+  {
+    "label": "Sponza Interior PT 512 8spp GPU+RR",
+    "rc": 0,
+    "wall_s": 1.73,
+    "render_ms": 1130.5,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [1130.5ms metal(Apple M1+rr):pt 8spp] 512x512 hash=132ba687158fa71d strict=PASS"
+  },
+  {
+    "label": "Sponza Interior PT 512 32spp GPU+RR",
+    "rc": 0,
+    "wall_s": 4.099,
+    "render_ms": 3529.8,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [3529.8ms metal(Apple M1+rr):pt 32spp] 512x512 hash=d665fd520d4629be strict=PASS"
+  },
+  {
+    "label": "Sponza Interior PT 1024 8spp GPU+RR",
+    "rc": 0,
+    "wall_s": 4.811,
+    "render_ms": 3833.8,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [3833.8ms metal(Apple M1+rr):pt 8spp] 1024x1024 hash=af4f8db9eaa61894 strict=PASS"
+  },
+  {
+    "label": "Sponza Interior PT 1024 32spp GPU+RR",
+    "rc": 0,
+    "wall_s": 13.861,
+    "render_ms": 13162.2,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [13162.2ms metal(Apple M1+rr):pt 32spp] 1024x1024 hash=d4376c03b6cf6e01 strict=PASS"
+  },
+  {
+    "label": "Sponza Interior RT 1080p MetalSR 0.5x TAA4",
+    "rc": 0,
+    "wall_s": 1.294,
+    "render_ms": 441.2,
+    "fps": null,
+    "strict": "PASS",
+    "line": "OK [441.2ms metal(Apple M1+sr):realtime 2.3fps csm=3 taa=4] 1920x1080 hash=d4887e118b4e7b4e strict=PASS"
+  },
+  {
+    "label": "Sponza RT 512 1.0x GPU",
+    "rc": 0,
+    "wall_s": 0.843,
+    "render_ms": 3.69,
+    "fps": 270.9,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 512x512 frames=24 upload=128.0ms scale=1.00 cas=0.35 | mean=3.69ms (270.9 FPS) p95=3.85ms (260.0 FPS)"
+  },
+  {
+    "label": "Sponza RT 1080p 1.0x GPU",
+    "rc": 0,
+    "wall_s": 1.126,
+    "render_ms": 22.57,
+    "fps": 44.3,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 1920x1080 frames=16 upload=151.6ms scale=1.00 cas=0.35 | mean=22.57ms (44.3 FPS) p95=28.64ms (34.9 FPS)"
+  },
+  {
+    "label": "Sponza RT 1080p MetalSR 0.67x",
+    "rc": 0,
+    "wall_s": 1.045,
+    "render_ms": 17.59,
+    "fps": 56.8,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 1920x1080 frames=16 upload=127.9ms scale=0.67 cas=0.35 | mean=17.59ms (56.8 FPS) p95=18.61ms (53.7 FPS)"
+  },
+  {
+    "label": "Sponza RT 1080p MetalSR 0.5x",
+    "rc": 0,
+    "wall_s": 0.942,
+    "render_ms": 12.62,
+    "fps": 79.2,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 1920x1080 frames=16 upload=128.9ms scale=0.50 cas=0.35 | mean=12.62ms (79.2 FPS) p95=12.52ms (79.8 FPS)"
+  },
+  {
+    "label": "Sponza RT 4K 1.0x GPU",
+    "rc": 0,
+    "wall_s": 1.396,
+    "render_ms": 76.59,
+    "fps": 13.1,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 3840x2160 frames=8 upload=126.9ms scale=1.00 cas=0.35 | mean=76.59ms (13.1 FPS) p95=81.87ms (12.2 FPS)"
+  },
+  {
+    "label": "Sponza RT 4K MetalSR 0.5x",
+    "rc": 0,
+    "wall_s": 1.337,
+    "render_ms": 50.51,
+    "fps": 19.8,
+    "strict": "-",
+    "line": "GPU_RT_TURNTABLE [metal:Apple M1] 3840x2160 frames=8 upload=146.9ms scale=0.50 cas=0.35 | mean=50.51ms (19.8 FPS) p95=52.16ms (19.2 FPS)"
+  }
+]
