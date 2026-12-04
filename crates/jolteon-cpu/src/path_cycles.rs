@@ -6,17 +6,27 @@
 //! - Indirect radiance clamping (`10.0`), Filter Glossy, Russian Roulette (`min_bounces = 3`),
 //!   Transparent Architectural Glass shadow approx, Cycles X Shadow Catcher ratio estimator, thin-lens DoF
 
-use crate::bsdf::{eval_bsdf, eval_bsdf_pdf, sample_bsdf, SurfacePoint};
+use crate::bsdf::{
+    eval_bsdf, eval_bsdf_pdf, intersect_closest_alpha, passes_alpha_mask, sample_bsdf, SurfacePoint,
+};
 use crate::env::BakedEnv;
 use crate::postfx::RenderBuffers;
 use crate::sampler::{concentric_disk, morton2d, parallel_for_chunks, ZSobolSampler};
 use jolteon_bvh::SceneBvh;
 use jolteon_ir::{
     Camera, CameraProjection, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3,
-    LOBE_EMISSION, LOBE_TRANSMISSION, PI, TAU,
+    LOBE_ALPHA_MASK, LOBE_EMISSION, LOBE_TRANSMISSION, PI, TAU,
 };
 
 const PT_TILE: usize = 16;
+
+/// Direct-lighting sampling strategy selector (FullMis in production; NeeOnly/BsdfOnly for Veach MIS verification).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MisMode {
+    FullMis,
+    NeeOnly,
+    BsdfOnly,
+}
 
 #[inline(always)]
 fn power_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
@@ -54,9 +64,63 @@ impl LightSampler {
     fn pick(&self, u: f32) -> (usize, f32) {
         if self.cdf.is_empty() { return (0, 0.0); }
         let idx = self.cdf.partition_point(|&v| v < u).min(self.cdf.len() - 1);
-        let prev = if idx == 0 { 0.0 } else { self.cdf[idx - 1] };
-        (idx, (self.cdf[idx] - prev).max(1e-6))
+        (idx, self.prob(idx))
     }
+
+    #[inline(always)]
+    fn prob(&self, idx: usize) -> f32 {
+        if idx >= self.cdf.len() { return 0.0; }
+        let prev = if idx == 0 { 0.0 } else { self.cdf[idx - 1] };
+        (self.cdf[idx] - prev).max(1e-6)
+    }
+}
+
+/// Exact analytical ray intersection against AreaRect and AreaDisk lights (front-emitting side only).
+/// Returns `(light_idx, t, radiance, solid_angle_pdf)` for the closest hit strictly before `max_t`.
+fn intersect_area_lights(lights: &[Light], ray: &Ray, max_t: f32) -> Option<(usize, f32, Vec3, f32)> {
+    let mut best: Option<(usize, f32, Vec3, f32)> = None;
+    let mut best_t = max_t;
+    for (li, light) in lights.iter().enumerate() {
+        match light.kind {
+            LightKind::AreaRect { size_x, size_y, .. } => {
+                let (lr, lu, ln) = light.area_frame();
+                let denom = ray.dir.dot(ln);
+                // Emitting side faces +ln, so an incoming ray hits the front when ray.dir . ln < 0
+                let cos_l = -denom;
+                if cos_l <= 1e-5 { continue; }
+                let t = (light.pos - ray.origin).dot(ln) / denom;
+                if t <= ray.t_min || t >= best_t { continue; }
+                let p = ray.at(t) - light.pos;
+                let u = p.dot(lr);
+                let v = p.dot(lu);
+                if u.abs() <= 0.5 * size_x && v.abs() <= 0.5 * size_y {
+                    let area = (size_x * size_y).max(1e-6);
+                    let pdf_sa = (t * t) / (area * cos_l);
+                    best_t = t;
+                    best = Some((li, t, light.radiance(), pdf_sa.max(1e-6)));
+                }
+            }
+            LightKind::AreaDisk { radius, .. } => {
+                let (lr, lu, ln) = light.area_frame();
+                let denom = ray.dir.dot(ln);
+                let cos_l = -denom;
+                if cos_l <= 1e-5 { continue; }
+                let t = (light.pos - ray.origin).dot(ln) / denom;
+                if t <= ray.t_min || t >= best_t { continue; }
+                let p = ray.at(t) - light.pos;
+                let u = p.dot(lr);
+                let v = p.dot(lu);
+                if u * u + v * v <= radius * radius {
+                    let area = (PI * radius * radius).max(1e-6);
+                    let pdf_sa = (t * t) / (area * cos_l);
+                    best_t = t;
+                    best = Some((li, t, light.radiance(), pdf_sa.max(1e-6)));
+                }
+            }
+            _ => {}
+        }
+    }
+    best
 }
 
 struct LightSample {
@@ -163,32 +227,39 @@ fn sample_single_light(light: &Light, pos: Vec3, u: Vec2) -> Option<LightSample>
     }
 }
 
-/// Fast shadow transmittance: uses instant early-exit `intersect_occluded` when scene has no glass;
-/// falls back to transparent glass shadow attenuation only when transmissive materials exist.
+/// Fast shadow transmittance: uses instant early-exit `intersect_occluded` when scene has no glass/alpha-mask;
+/// steps cleanly through `LOBE_ALPHA_MASK` cutouts (100% transmittance) and transmissive glass attenuation.
 #[inline]
 fn trace_shadow_transmittance(
     scene: &Scene,
     bvh: &SceneBvh,
     has_transmissive: bool,
+    has_alpha_mask: bool,
     origin: Vec3,
     dir: Vec3,
     max_t: f32,
 ) -> Vec3 {
-    if !has_transmissive {
+    if !has_transmissive && !has_alpha_mask {
         let ray = Ray::new(origin, dir, 1e-4, max_t - 1e-4);
         return if bvh.intersect_occluded(&ray) { Vec3::ZERO } else { Vec3::ONE };
     }
     let mut o = origin;
     let mut rem = max_t;
     let mut trans = Vec3::ONE;
-    for _ in 0..3 {
+    for _ in 0..8 {
         let ray = Ray::new(o, dir, 1e-4, rem - 1e-4);
         let Some(hit) = bvh.intersect_closest(&ray) else {
             return trans;
         };
         let tri = &bvh.tris[hit.tri_idx as usize];
+        if has_alpha_mask && !passes_alpha_mask(scene, tri, hit.u, hit.v) {
+            o = ray.at(hit.t) + dir * 2e-4;
+            rem -= hit.t + 2e-4;
+            if rem <= 1e-4 { return trans; }
+            continue;
+        }
         let mat = &scene.materials[tri.mat_idx as usize];
-        if (mat.pbr.flags & LOBE_TRANSMISSION) != 0 && mat.pbr.transmission_weight > 0.3 {
+        if has_transmissive && (mat.pbr.flags & LOBE_TRANSMISSION) != 0 && mat.pbr.transmission_weight > 0.3 {
             let atten = Vec3::from_array(mat.pbr.transmission_color) * (0.88 * mat.pbr.transmission_weight);
             trans *= atten;
             if trans.max_elem() < 0.02 { return Vec3::ZERO; }
@@ -248,6 +319,17 @@ fn generate_camera_ray(
 
 /// Render using Cycles-Lite Path Tracing Mode (`BVH4`+WiVe+Woop + `ZSobol` + Light Tree + MIS + Adaptive).
 pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &RenderConfig) -> RenderBuffers {
+    render_path_cycles_with_mode(scene, bvh, env, cfg, MisMode::FullMis)
+}
+
+/// Render Cycles-Lite Path Tracing with explicit MIS strategy (used by Veach MIS verification suite).
+pub fn render_path_cycles_with_mode(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    env: &BakedEnv,
+    cfg: &RenderConfig,
+    mis_mode: MisMode,
+) -> RenderBuffers {
     let w = cfg.width as usize;
     let h = cfg.height as usize;
     let aspect = w as f32 / h.max(1) as f32;
@@ -264,6 +346,10 @@ pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &R
         .materials
         .iter()
         .any(|m| (m.pbr.flags & LOBE_TRANSMISSION) != 0 && m.pbr.transmission_weight > 0.3);
+    let has_alpha_mask = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
 
     // Morton-ordered 16×16 tiles for L1 cache coherence
     let tx_cnt = (w + PT_TILE - 1) / PT_TILE;
@@ -320,7 +406,7 @@ pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &R
                     );
 
                     let (rad, alpha, primary_info) = trace_path(
-                        scene, bvh, env, &light_sampler, has_transmissive, ray, &mut sampler, cfg,
+                        scene, bvh, env, &light_sampler, has_transmissive, has_alpha_mask, ray, &mut sampler, cfg, mis_mode,
                         &mut l_energy, &mut e_energy, &mut sh_hits, &mut sh_tests,
                     );
 
@@ -350,7 +436,9 @@ pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &R
                     welford_mean += delta / samples_done as f32;
                     welford_m2 += delta * (lum - welford_mean);
 
-                    // Cycles dual-buffer adaptive convergence check every 8 samples (1/sqrt(N) standard error)
+                    // Cycles dual-buffer adaptive convergence check every 8 samples:
+                    // `|mean_all - mean_even|` is ALREADY the O(1/sqrt(N)) standard-error estimator
+                    // (Var((mean_odd - mean_even)/2) = sigma^2 / N), so no extra 1/sqrt(N) factor!
                     if cfg.adaptive_threshold > 0.0
                         && samples_done >= min_adaptive_spp
                         && (samples_done & 7) == 0
@@ -359,8 +447,7 @@ pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &R
                         let mean_all = sum_all / samples_done as f32;
                         let mean_even = sum_even / even_cnt as f32;
                         let diff = (mean_all - mean_even).abs();
-                        let inv_sqrt_n = 1.0 / (samples_done as f32).sqrt();
-                        let err = ((diff.x + diff.y + diff.z) / (mean_all.x + mean_all.y + mean_all.z + 0.05)) * inv_sqrt_n;
+                        let err = (diff.x + diff.y + diff.z) / (mean_all.x + mean_all.y + mean_all.z + 0.05);
                         pixel_err = err;
                         if err < cfg.adaptive_threshold {
                             converged = true;
@@ -381,8 +468,7 @@ pub fn render_path_cycles(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &R
                     let mean_all = sum_all * inv_n;
                     let mean_even = sum_even / even_cnt as f32;
                     let diff = (mean_all - mean_even).abs();
-                    let inv_sqrt_n = 1.0 / (samples_done as f32).sqrt();
-                    pixel_err = ((diff.x + diff.y + diff.z) / (mean_all.x + mean_all.y + mean_all.z + 0.05)) * inv_sqrt_n;
+                    pixel_err = (diff.x + diff.y + diff.z) / (mean_all.x + mean_all.y + mean_all.z + 0.05);
                     if pixel_err < cfg.adaptive_threshold || cfg.adaptive_threshold <= 0.0 {
                         converged = true;
                     }
@@ -420,9 +506,11 @@ fn trace_path(
     env: &BakedEnv,
     light_sampler: &LightSampler,
     has_transmissive: bool,
+    has_alpha_mask: bool,
     mut ray: Ray,
     sampler: &mut ZSobolSampler,
     cfg: &RenderConfig,
+    mis_mode: MisMode,
     l_energy: &mut [f64],
     e_energy: &mut f64,
     sh_hits: &mut u64,
@@ -434,20 +522,64 @@ fn trace_path(
     let mut last_bsdf_pdf = 1.0f32;
     let mut last_was_delta = true;
     let mut min_rough_clamp = 0.0f32; // Filter Glossy to prevent specular-on-diffuse fireflies
+    let m_cand: usize = if scene.lights.len() > 8 { 4 } else { 1 };
+    let clamp_indirect = |c: Vec3, bounce: u32| -> Vec3 {
+        if bounce > 0 && cfg.indirect_clamp > 0.0 {
+            clamp_luminance(c, cfg.indirect_clamp)
+        } else {
+            c
+        }
+    };
 
     for bounce in 0..=cfg.max_bounces {
-        let Some(hit) = bvh.intersect_closest(&ray) else {
+        let mesh_hit = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask);
+        let max_t = mesh_hit.as_ref().map(|h| h.t).unwrap_or(ray.t_max);
+
+        // Intersect analytical AreaRect/AreaDisk lights on secondary BSDF rays so MIS is exact & lossless.
+        if bounce > 0 && !scene.lights.is_empty() {
+            if let Some((li, _lt, l_rad, l_pdf_sa)) = intersect_area_lights(&scene.lights, &ray, max_t) {
+                let w_mis = match mis_mode {
+                    MisMode::NeeOnly => if last_was_delta { 1.0 } else { 0.0 },
+                    MisMode::BsdfOnly => 1.0,
+                    MisMode::FullMis => {
+                        if last_was_delta {
+                            1.0
+                        } else {
+                            let p_light = l_pdf_sa * light_sampler.prob(li) * (m_cand as f32);
+                            power_heuristic(last_bsdf_pdf, p_light)
+                        }
+                    }
+                };
+                if w_mis > 0.0 {
+                    let contrib = throughput * l_rad * w_mis;
+                    let clamped = clamp_indirect(contrib, bounce);
+                    radiance += clamped;
+                    l_energy[li] += clamped.luminance() as f64;
+                }
+                return (radiance, 1.0, primary_info);
+            }
+        }
+
+        let Some(hit) = mesh_hit else {
             let env_rad = env.eval_dir(ray.dir);
-            let contrib = if bounce == 0 || last_was_delta {
-                throughput * env_rad
+            let w_mis = if bounce == 0 || last_was_delta {
+                1.0
             } else {
-                let env_pdf = env.pdf_dir(ray.dir);
-                let w_mis = power_heuristic(last_bsdf_pdf, env_pdf);
-                throughput * env_rad * w_mis
+                match mis_mode {
+                    MisMode::NeeOnly => 0.0,
+                    MisMode::BsdfOnly => 1.0,
+                    MisMode::FullMis => {
+                        let env_pdf = env.pdf_dir(ray.dir);
+                        power_heuristic(last_bsdf_pdf, env_pdf)
+                    }
+                }
             };
-            let clamped = if bounce > 0 { clamp_luminance(contrib, 10.0) } else { contrib };
-            radiance += clamped;
-            *e_energy += clamped.luminance() as f64;
+            if w_mis > 0.0 {
+                let contrib = throughput * env_rad * w_mis;
+                let clamped = clamp_indirect(contrib, bounce);
+                radiance += clamped;
+                *e_energy += clamped.luminance() as f64;
+            }
             let alpha = if bounce == 0 && cfg.transparent_bg { 0.0 } else { 1.0 };
             return (radiance, alpha, primary_info);
         };
@@ -470,8 +602,8 @@ fn trace_path(
         let mat = &scene.materials[tri.mat_idx as usize];
         let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal, interp_n, tan, uv, front);
 
-        // Filter Glossy on secondary bounces
-        if bounce > 0 && min_rough_clamp > sp.roughness {
+        // Optional Filter Glossy on secondary bounces
+        if cfg.filter_glossy && bounce > 0 && min_rough_clamp > sp.roughness {
             sp.roughness = min_rough_clamp;
             let a = sp.roughness * sp.roughness;
             sp.alpha_x = sp.alpha_x.max(a);
@@ -498,7 +630,7 @@ fn trace_path(
                         if ndl > 0.0 {
                             let c = ls.radiance * (ndl / (ls.pdf * l_prob));
                             l_unocc += c;
-                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, pos + sp.geom_n * 1e-4, ls.wi, ls.dist);
+                            let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, pos + sp.geom_n * 1e-4, ls.wi, ls.dist);
                             l_occ += c * tr;
                         }
                     }
@@ -508,7 +640,7 @@ fn trace_path(
                 if ndl_e > 0.0 {
                     let c = er * (ndl_e / ep);
                     l_unocc += c;
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, pos + sp.geom_n * 1e-4, ed, 1e6);
+                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, pos + sp.geom_n * 1e-4, ed, 1e6);
                     l_occ += c * tr;
                 }
                 let ratio = (l_occ.luminance() / l_unocc.luminance().max(1e-5)).clamp(0.0, 1.0);
@@ -523,7 +655,7 @@ fn trace_path(
         // Surface emission
         if sp.emission.max_elem() > 0.0 {
             let em = throughput * sp.emission;
-            radiance += if bounce > 0 { clamp_luminance(em, 10.0) } else { em };
+            radiance += clamp_indirect(em, bounce);
         }
 
         if bounce == cfg.max_bounces { break; }
@@ -531,8 +663,7 @@ fn trace_path(
         let shadow_origin = pos + sp.geom_n * 2e-4;
 
         // Next Event Estimation (NEE): Direct Analytical Lights (with Local RIS M=4 for many lights)
-        if !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
-            let m_cand = if scene.lights.len() > 8 { 4 } else { 1 };
+        if mis_mode != MisMode::BsdfOnly && !scene.lights.is_empty() && light_sampler.total_power > 0.0 {
             let mut chosen: Option<(usize, LightSample, Vec3, f32)> = None;
             let mut w_sum = 0.0f32;
             let mut chosen_p_hat = 0.0f32;
@@ -566,17 +697,19 @@ fn trace_path(
                     0.0
                 };
                 let unocc = throughput * f * ls.radiance * (ndl * inv_eff_pdf);
-                if unocc.max_elem() > 1e-4 {
+                if unocc.max_elem() > 1e-6 {
                     *sh_tests += 1;
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, shadow_origin, ls.wi, ls.dist);
+                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, shadow_origin, ls.wi, ls.dist);
                     if tr.max_elem() > 1e-4 {
-                        let w_mis = if ls.is_delta {
+                        let w_mis = if ls.is_delta || mis_mode == MisMode::NeeOnly {
                             1.0
                         } else {
-                            power_heuristic(p_src, eval_bsdf_pdf(&sp, wo, ls.wi))
+                            // Deterministic MIS weight matching secondary BSDF area-light hit
+                            // (provably unbiased for both m_cand=1 and M-candidate RIS!).
+                            power_heuristic(p_src * (m_cand as f32), eval_bsdf_pdf(&sp, wo, ls.wi))
                         };
                         let c = unocc * tr * w_mis;
-                        let clamped = if bounce > 0 { clamp_luminance(c, 10.0) } else { c };
+                        let clamped = clamp_indirect(c, bounce);
                         radiance += clamped;
                         l_energy[li] += clamped.luminance() as f64;
                     } else {
@@ -587,19 +720,23 @@ fn trace_path(
         }
 
         // Next Event Estimation (NEE): Environment HDRI / Physical Sky (MIS with BSDF)
-        if env.total_weight > 0.0 {
+        if mis_mode != MisMode::BsdfOnly && env.total_weight > 0.0 {
             let (wi_e, env_rad, env_pdf) = env.sample(sampler.next_2d());
             let ndl = sp.shading_n.dot(wi_e);
             if ndl > 1e-5 {
                 let f = eval_bsdf(&sp, wo, wi_e);
                 let unocc = throughput * f * env_rad * (ndl / env_pdf);
-                if unocc.max_elem() > 1e-4 {
-                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, shadow_origin, wi_e, 1e6);
+                if unocc.max_elem() > 1e-6 {
+                    let tr = trace_shadow_transmittance(scene, bvh, has_transmissive, has_alpha_mask, shadow_origin, wi_e, 1e6);
                     if tr.max_elem() > 1e-4 {
-                        let bsdf_pdf = eval_bsdf_pdf(&sp, wo, wi_e);
-                        let w_mis = power_heuristic(env_pdf, bsdf_pdf);
+                        let w_mis = if mis_mode == MisMode::NeeOnly {
+                            1.0
+                        } else {
+                            let bsdf_pdf = eval_bsdf_pdf(&sp, wo, wi_e);
+                            power_heuristic(env_pdf, bsdf_pdf)
+                        };
                         let c = unocc * tr * w_mis;
-                        let clamped = if bounce > 0 { clamp_luminance(c, 10.0) } else { c };
+                        let clamped = clamp_indirect(c, bounce);
                         radiance += clamped;
                         *e_energy += clamped.luminance() as f64;
                     }

@@ -31,8 +31,8 @@ impl BakedEnv {
         let (width, height, mut pixels) = match &cfg.preset {
             EnvPreset::Solid(c) => (16, 8, vec![*c * exposure_scale; 16 * 8]),
             EnvPreset::Hdri(tex) => {
-                let w = (tex.width as usize).clamp(32, 512);
-                let h = (tex.height as usize).clamp(16, 256);
+                let w = (tex.width as usize).clamp(32, 1024);
+                let h = (tex.height as usize).clamp(16, 512);
                 let mut pix = vec![Vec3::ZERO; w * h];
                 for y in 0..h {
                     let v = (y as f32 + 0.5) / h as f32;
@@ -438,7 +438,7 @@ fn bake_specular_mips(w: usize, h: usize, base: &[Vec3]) -> Vec<(usize, usize, V
     mips
 }
 
-/// Zero-dependency Radiance `.hdr` (RGBE / new-style RLE) loader (~100 LOC).
+/// Zero-dependency Radiance `.hdr` (RGBE: uncompressed, legacy RLE, and new-style adaptive RLE) loader.
 pub fn load_radiance_hdr(name: &str, bytes: &[u8]) -> Result<Texture2D, String> {
     let mut pos = 0usize;
     let read_line = |pos: &mut usize| -> Option<&[u8]> {
@@ -450,19 +450,30 @@ pub fn load_radiance_hdr(name: &str, bytes: &[u8]) -> Result<Texture2D, String> 
         Some(&bytes[start..end])
     };
 
-    // Parse header until blank line
+    // Parse header until blank line (accumulating Radiance EXPOSURE= lines)
     let mut found_blank = false;
+    let mut header_exposure = 1.0f32;
     while let Some(line) = read_line(&mut pos) {
         let s = std::str::from_utf8(line).unwrap_or("").trim();
         if s.is_empty() { found_blank = true; break; }
+        if let Some(rest) = s.strip_prefix("EXPOSURE=") {
+            if let Ok(v) = rest.trim().parse::<f32>() {
+                if v > 1e-6 && v.is_finite() {
+                    header_exposure *= v;
+                }
+            }
+        }
     }
     if !found_blank { return Err("hdr: missing blank header separator".into()); }
+    let inv_hdr_exp = 1.0 / header_exposure;
 
     let res_line = std::str::from_utf8(read_line(&mut pos).ok_or("hdr: missing resolution")?)
         .map_err(|_| "hdr: invalid utf8 resolution")?;
     let parts: Vec<&str> = res_line.split_whitespace().collect();
     if parts.len() < 4 { return Err(format!("hdr: bad resolution line '{res_line}'")); }
+    let flip_y = parts[0] == "+Y";
     let height: usize = parts[1].parse().map_err(|_| "hdr: bad height")?;
+    let flip_x = parts[2] == "-X";
     let width: usize = parts[3].parse().map_err(|_| "hdr: bad width")?;
     if width == 0 || height == 0 || width > 16384 || height > 8192 {
         return Err("hdr: invalid dimensions".into());
@@ -473,7 +484,8 @@ pub fn load_radiance_hdr(name: &str, bytes: &[u8]) -> Result<Texture2D, String> 
 
     for y in 0..height {
         if pos + 4 > bytes.len() { return Err("hdr: unexpected EOF".into()); }
-        let is_new_rle = bytes[pos] == 2 && bytes[pos + 1] == 2
+        let is_new_rle = width >= 8 && width <= 0x7FFF
+            && bytes[pos] == 2 && bytes[pos + 1] == 2
             && ((bytes[pos + 2] as usize) << 8 | bytes[pos + 3] as usize) == width;
         if is_new_rle {
             pos += 4;
@@ -500,19 +512,37 @@ pub fn load_radiance_hdr(name: &str, bytes: &[u8]) -> Result<Texture2D, String> 
                 }
             }
         } else {
-            for x in 0..width {
-                if pos + 4 > bytes.len() { return Err("hdr: truncated raw scanline".into()); }
-                scan[x] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+            // Uncompressed or legacy Radiance RLE (`1, 1, 1, count`)
+            let mut x = 0usize;
+            let mut rshift = 0u32;
+            while x < width {
+                if pos + 4 > bytes.len() { return Err("hdr: truncated scanline".into()); }
+                let px = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
                 pos += 4;
+                if px[0] == 1 && px[1] == 1 && px[2] == 1 && x > 0 {
+                    let count = (px[3] as usize) << rshift;
+                    let prev = scan[x - 1];
+                    for _ in 0..count {
+                        if x < width { scan[x] = prev; x += 1; }
+                    }
+                    rshift += 8;
+                } else {
+                    scan[x] = px;
+                    x += 1;
+                    rshift = 0;
+                }
             }
         }
+
+        let dst_y = if flip_y { height - 1 - y } else { y };
         for x in 0..width {
             let [r, g, b, e] = scan[x];
-            let idx = (y * width + x) * 4;
+            let dst_x = if flip_x { width - 1 - x } else { x };
+            let idx = (dst_y * width + dst_x) * 4;
             if e == 0 {
                 rgba32f[idx..idx + 4].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
             } else {
-                let f = 2.0f32.powi(e as i32 - 128 - 8);
+                let f = 2.0f32.powi(e as i32 - 128 - 8) * inv_hdr_exp;
                 rgba32f[idx] = (r as f32 + 0.5) * f;
                 rgba32f[idx + 1] = (g as f32 + 0.5) * f;
                 rgba32f[idx + 2] = (b as f32 + 0.5) * f;
@@ -522,4 +552,28 @@ pub fn load_radiance_hdr(name: &str, bytes: &[u8]) -> Result<Texture2D, String> 
     }
 
     Ok(Texture2D::from_rgba32f(name, width as u32, height as u32, rgba32f))
+}
+
+/// Encode linear HDR RGB pixels into standard Radiance `.hdr` (RGBE) bytes.
+pub fn encode_radiance_hdr(width: u32, height: u32, pixels: &[Vec3]) -> Vec<u8> {
+    let mut out = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
+    out.reserve((width * height * 4) as usize);
+    for c in pixels.iter().take((width * height) as usize) {
+        let r = c.x.max(0.0);
+        let g = c.y.max(0.0);
+        let b = c.z.max(0.0);
+        let v = r.max(g).max(b);
+        if v < 1e-32 || !v.is_finite() {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let exp = (v.log2().floor() as i32) + 1;
+            let scale = 2.0f32.powi(8 - exp);
+            let e = (exp + 128).clamp(1, 255) as u8;
+            out.push((r * scale).clamp(0.0, 255.0) as u8);
+            out.push((g * scale).clamp(0.0, 255.0) as u8);
+            out.push((b * scale).clamp(0.0, 255.0) as u8);
+            out.push(e);
+        }
+    }
+    out
 }

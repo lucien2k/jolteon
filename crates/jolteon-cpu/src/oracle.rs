@@ -4,7 +4,7 @@
 use crate::bsdf::white_furnace_check;
 use crate::postfx::RenderBuffers;
 use jolteon_bvh::SceneBvh;
-use jolteon_ir::{fnv1a_64, linear_to_srgb, Ray, RenderConfig, RenderEngineKind, Scene, Vec3};
+use jolteon_ir::{fnv1a_64, linear_to_srgb, srgb_to_linear, Ray, RenderConfig, RenderEngineKind, Scene, Vec3};
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 
@@ -188,10 +188,12 @@ pub fn audit_render(
         if !c.is_finite() {
             nan_count += 1;
         }
-        let r = rgba8[i * 4] as f32 / 255.0;
-        let g = rgba8[i * 4 + 1] as f32 / 255.0;
-        let b = rgba8[i * 4 + 2] as f32 / 255.0;
-        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let r = srgb_to_linear(rgba8[i * 4] as f32 / 255.0);
+        let g = srgb_to_linear(rgba8[i * 4 + 1] as f32 / 255.0);
+        let b = srgb_to_linear(rgba8[i * 4 + 2] as f32 / 255.0);
+        // True Rec.709 linear display luminance, re-encoded to perceptual sRGB lightness for exposure thresholds.
+        let y_lin = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let y = linear_to_srgb(y_lin);
         lums.push(y);
         if y < 0.02 { black_cnt += 1; }
         if y > 0.98 { blown_cnt += 1; }
@@ -255,16 +257,17 @@ pub fn audit_render(
     let mut hero_uv_min = [1.0f32; 2];
     let mut hero_uv_max = [0.0f32; 2];
 
-    // Detect enclosed interior camera (camera sits strictly inside scene AABB, e.g. Sponza atrium/room)
-    let cp = scene.camera.pos;
-    let is_interior = bvh.bounds.is_valid()
-        && cp.x > bvh.bounds.min.x
-        && cp.x < bvh.bounds.max.x
-        && cp.y > bvh.bounds.min.y
-        && cp.y < bvh.bounds.max.y
-        && cp.z > bvh.bounds.min.z
-        && cp.z < bvh.bounds.max.z;
+    // Detect enclosed interior camera: camera sits strictly inside the HERO AABB (e.g. Sponza atrium/room),
+    // NOT merely inside a non-hero studio cyclorama backdrop!
     let hero_total_b = scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
+    let cp = scene.camera.pos;
+    let is_interior = hero_total_b.is_valid()
+        && cp.x > hero_total_b.min.x
+        && cp.x < hero_total_b.max.x
+        && cp.y > hero_total_b.min.y
+        && cp.y < hero_total_b.max.y
+        && cp.z > hero_total_b.min.z
+        && cp.z < hero_total_b.max.z;
     let hero_total_vol = if hero_total_b.is_valid() {
         let e = hero_total_b.extent();
         (e.x * e.y * e.z).max(1e-9)
@@ -374,9 +377,10 @@ pub fn audit_render(
     }
 
     if any_hero {
-        if is_interior {
+        let is_composed = is_interior || scene.camera_from_asset;
+        if is_composed {
             if total_hero_vis_px == 0 {
-                failures.push("VIS_OK: interior scene has 0 visible pixels".into());
+                failures.push("VIS_OK: scene has 0 visible hero pixels".into());
             }
         } else {
             for (name, reason, occ_is_hero, vol_frac) in pending_occluded {
@@ -392,7 +396,7 @@ pub fn audit_render(
         if max_fill < 0.08 {
             failures.push(format!("FRAME_OK: hero too small in frame (fill={:.0}x{:.0}%)", h_fill_u * 100.0, h_fill_v * 100.0));
         }
-        if !is_interior && total_hero_border > 0 {
+        if !is_composed && total_hero_border > 0 {
             failures.push(format!("CLIP=0: hero clipped by frame edge ({total_hero_border} border px)"));
         }
     }

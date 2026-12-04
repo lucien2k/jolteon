@@ -3,7 +3,7 @@
 use jolteon_bvh::SceneBvh;
 use jolteon_cpu::env::BakedEnv;
 use jolteon_ir::{
-    Camera, CameraProjection, LightKind, RenderConfig, Scene, LOBE_TRANSMISSION, PI,
+    Camera, CameraProjection, LightKind, RenderConfig, Scene, LOBE_ALPHA_MASK, LOBE_TRANSMISSION, PI,
 };
 
 /// 160-byte per-triangle shading payload (matches `GpuTriShade` in `shaders.metal`).
@@ -21,7 +21,7 @@ pub struct GpuTriShade {
 }
 const _: () = assert!(std::mem::size_of::<GpuTriShade>() == 128);
 
-/// 128-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
+/// 144-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuMaterial {
@@ -33,8 +33,9 @@ pub struct GpuMaterial {
     pub uv_xform: [f32; 4],           // offset.xy, scale.xy
     pub tex_ids_a: [i32; 4],          // base, mr, normal, occ (-1 = none)
     pub tex_ids_b: [f32; 4],          // emissive_id_bits, normal_scale, occ_strength, flags_bits
+    pub alpha_uv_rot: [f32; 4],       // opacity, alpha_cutoff, uv_rotation, 0.0
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 128);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 144);
 
 /// 16-byte descriptor into the flat RGBA8 texture heap.
 #[repr(C)]
@@ -129,6 +130,7 @@ pub struct PackedSceneArrays {
     pub env_row_cdf: Vec<f32>,
     pub env_cond_cdf: Vec<f32>,
     pub has_transmissive: bool,
+    pub has_alpha_mask: bool,
 }
 
 pub fn pack_scene_for_gpu(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv) -> PackedSceneArrays {
@@ -163,7 +165,7 @@ pub fn pack_scene_for_gpu(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv) -> Pack
         if !tex.rgba8.is_empty() {
             tex_pixels.extend_from_slice(&tex.rgba8);
         } else if !tex.rgba32f.is_empty() {
-            for &v in &tex.rgba32f {
+            for &v in tex.rgba32f.iter() {
                 tex_pixels.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
             }
         } else {
@@ -179,11 +181,15 @@ pub fn pack_scene_for_gpu(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv) -> Pack
 
     // 3. Materials
     let mut has_transmissive = false;
+    let mut has_alpha_mask = false;
     let mut materials = Vec::with_capacity(scene.materials.len());
     for mat in &scene.materials {
         let p = &mat.pbr;
         if (p.flags & LOBE_TRANSMISSION) != 0 && p.transmission_weight > 0.3 {
             has_transmissive = true;
+        }
+        if (p.flags & LOBE_ALPHA_MASK) != 0 {
+            has_alpha_mask = true;
         }
         let mt = &mat.textures;
         let tid = |o: Option<u32>| o.map(|v| v as i32).unwrap_or(-1);
@@ -206,6 +212,7 @@ pub fn pack_scene_for_gpu(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv) -> Pack
                 mt.occlusion_strength,
                 f32::from_bits(p.flags),
             ],
+            alpha_uv_rot: [p.opacity, p.alpha_cutoff, mt.uv_transform.rotation, 0.0],
         });
     }
 
@@ -289,6 +296,7 @@ pub fn pack_scene_for_gpu(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv) -> Pack
         env_row_cdf: env.row_cdf.clone(),
         env_cond_cdf: env.cond_cdf.clone(),
         has_transmissive,
+        has_alpha_mask,
     }
 }
 
@@ -298,6 +306,7 @@ pub fn build_frame_params(
     root_node: u32,
     num_lights: u32,
     has_transmissive: bool,
+    has_alpha_mask: bool,
     frame_idx: u32,
     jit_px: (f32, f32),
     prev_cam: Option<&Camera>,
@@ -329,7 +338,7 @@ pub fn build_frame_params(
         dims_spp_bounces: [cfg.width, cfg.height, cfg.spp.max(1), cfg.max_bounces],
         flags_seed: [root_node, num_lights, cfg.seed, frame_idx],
         opts: [
-            if has_transmissive { 1 } else { 0 },
+            (if has_transmissive { 1u32 } else { 0u32 }) | (if has_alpha_mask { 2u32 } else { 0u32 }),
             if cfg.transparent_bg { 1 } else { 0 },
             use_ortho,
             ortho_scale.to_bits(),

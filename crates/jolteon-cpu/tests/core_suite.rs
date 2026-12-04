@@ -307,3 +307,116 @@ fn test_gltf_camera_lights_data_uri_and_rt_sheen() {
     let red_on: f32 = r_on.buffers.beauty.iter().map(|c| c.x).sum();
     assert!(red_on > red_off * 1.02, "RT sheen should brighten velvet red energy ({red_on} vs {red_off})");
 }
+
+#[test]
+fn test_alpha_mask_cutout_rays_and_shadows() {
+    use jolteon_ir::{Mesh, OpenPbrParams, Texture2D, Vec2, LOBE_ALPHA_MASK, LOBE_DOUBLE_SIDED};
+
+    // Create a 32x32 RGBA leaf card texture: center disc opaque green, outer border alpha=0
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let dx = (x as f32 + 0.5) / 32.0 - 0.5;
+            let dy = (y as f32 + 0.5) / 32.0 - 0.5;
+            let inside = dx * dx + dy * dy < 0.28 * 0.28;
+            let o = (y * 32 + x) * 4;
+            rgba[o] = 30;
+            rgba[o + 1] = 210;
+            rgba[o + 2] = 40;
+            rgba[o + 3] = if inside { 255 } else { 0 };
+        }
+    }
+
+    let mut scene = Scene::default();
+    let leaf_tex = scene.add_texture(Texture2D::from_rgba8("leaf_mask", 32, 32, rgba, true));
+
+    // Material 0: bright red backdrop
+    let mut p_red = OpenPbrParams::default();
+    p_red.base_color = [0.95, 0.08, 0.08];
+    p_red.specular_roughness = 0.9;
+    let m_red = scene.add_material(Material::from_pbr("red_wall", p_red));
+
+    // Material 1: alpha-masked leaf card
+    let mut p_leaf = OpenPbrParams::default();
+    p_leaf.base_color = [1.0, 1.0, 1.0];
+    p_leaf.specular_roughness = 0.7;
+    p_leaf.alpha_cutoff = 0.5;
+    p_leaf.flags = LOBE_ALPHA_MASK | LOBE_DOUBLE_SIDED;
+    let mut mat_leaf = Material::from_pbr("leaf", p_leaf);
+    mat_leaf.textures.base_color = Some(leaf_tex);
+    let m_leaf = scene.add_material(mat_leaf);
+
+    // Quad helper facing -Y (camera looks along +Y)
+    let make_quad = |name: &str, y: f32, half: f32, mat_id: u32| {
+        let mut m = Mesh {
+            name: name.into(),
+            positions: vec![
+                Vec3::new(-half, y, -half),
+                Vec3::new(half, y, -half),
+                Vec3::new(half, y, half),
+                Vec3::new(-half, y, half),
+            ],
+            normals: vec![Vec3::new(0.0, -1.0, 0.0); 4],
+            uvs: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+            ],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            tri_materials: vec![mat_id, mat_id],
+            ..Mesh::default()
+        };
+        m.ensure_tangents();
+        m
+    };
+
+    let bg_mesh = scene.add_mesh(make_quad("backdrop", 1.0, 4.0, m_red));
+    let leaf_mesh = scene.add_mesh(make_quad("leaf_card", 0.0, 1.2, m_leaf));
+    scene.add_object(SceneObject::new(1, "backdrop", bg_mesh));
+    scene.add_object(SceneObject::new(2, "leaf_card", leaf_mesh));
+
+    scene.camera.pos = Vec3::new(0.0, -3.0, 0.0);
+    scene.camera.target = Vec3::new(0.0, 0.0, 0.0);
+    scene.camera.fov_y_deg = 45.0;
+    scene.lights.push(Light::sun("sun", Vec3::new(0.0, -1.0, 0.25).normalize(), Vec3::ONE, 6.0, 0.5));
+
+    // Verify both Path Tracing and Real-Time see green leaf center AND red backdrop through transparent corners!
+    for engine in [RenderEngineKind::Path, RenderEngineKind::Realtime] {
+        let mut cfg = RenderConfig::default();
+        cfg.width = 64; cfg.height = 64; cfg.spp = 4; cfg.engine = engine; cfg.strict = false;
+        let out = render_scene(&scene, &cfg);
+        let center = out.buffers.beauty[32 * 64 + 32];
+        let corner = out.buffers.beauty[10 * 64 + 10]; // inside leaf card quad (r=0.48 > disc r=0.28)!
+        assert!(center.y > center.x * 1.5, "{engine:?}: center should hit green leaf disc ({center:?})");
+        assert!(corner.x > corner.y * 2.0, "{engine:?}: transparent leaf corner must pass through to red backdrop ({corner:?})");
+    }
+}
+
+#[test]
+fn test_radiance_hdr_roundtrip_and_ibl_render() {
+    use jolteon_cpu::env::{encode_radiance_hdr, load_radiance_hdr};
+    use jolteon_ir::EnvPreset;
+
+    let (w, h) = (64u32, 32u32);
+    let mut pix = vec![Vec3::new(0.15, 0.25, 0.45); (w * h) as usize];
+    // Bright warm HDR softbox in upper hemisphere (values > 1.0 verify true HDR exponent encoding!)
+    for y in 2..10 {
+        for x in 10..24 {
+            pix[(y * w + x) as usize] = Vec3::new(24.0, 16.0, 6.0);
+        }
+    }
+    let hdr_bytes = encode_radiance_hdr(w, h, &pix);
+    let decoded = load_radiance_hdr("test_studio.hdr", &hdr_bytes).expect("decode synthetic hdr");
+    assert_eq!(decoded.width, w);
+    assert_eq!(decoded.height, h);
+    let hot = decoded.sample_bilinear(17.0 / w as f32, 6.0 / h as f32);
+    assert!((hot.x - 24.0).abs() < 0.6 && (hot.y - 16.0).abs() < 0.5, "HDR peak mismatch: {hot:?}");
+
+    let mut scene = build_studio_scene();
+    scene.env.preset = EnvPreset::Hdri(decoded);
+    let mut cfg = RenderConfig::default();
+    cfg.width = 96; cfg.height = 96; cfg.spp = 8; cfg.engine = RenderEngineKind::Path;
+    let out = render_scene(&scene, &cfg);
+    assert!(out.audit.strict_pass, "HDRI render failed strict: {:?}", out.audit.failures);
+}
