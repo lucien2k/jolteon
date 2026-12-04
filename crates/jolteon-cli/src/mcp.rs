@@ -57,7 +57,7 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JVal>) -> (Strin
             }
             let code = args.and_then(|a| a.get("code")).and_then(|v| v.as_str()).unwrap_or("");
             let strict = args.and_then(|a| a.get("strict")).and_then(|v| v.as_bool()).unwrap_or(true);
-            let out = session.eval(code, strict);
+            let out = session.eval_probe(code, strict);
             (out.summary, !out.ok && strict)
         }
         "inspect" => {
@@ -97,9 +97,7 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JVal>) -> (Strin
                     fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
                 })
             } else {
-                let b = session.export_png();
-                let n = b.len();
-                fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
+                session.export_png_to_path(std::path::Path::new(path))
             };
             match res {
                 Ok(n) => (format!("wrote {n} bytes to {path}"), false),

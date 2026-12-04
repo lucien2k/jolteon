@@ -77,6 +77,7 @@ pub struct Session {
     pub config: RenderConfig,
     pub vars: BTreeMap<String, Vec<usize>>,
     pub last_render: Option<RenderOutput>,
+    pub last_probe_summary: Option<String>,
     pub temporal: TemporalHistory,
     cached_bvh: Option<(u64, std::sync::Arc<SceneBvh>)>,
     cached_env: Option<(u64, std::sync::Arc<jolteon_cpu::env::BakedEnv>)>,
@@ -162,6 +163,7 @@ impl Session {
             config: RenderConfig::default(),
             vars: BTreeMap::new(),
             last_render: None,
+            last_probe_summary: None,
             temporal: TemporalHistory::new(),
             cached_bvh: None,
             cached_env: None,
@@ -222,6 +224,7 @@ impl Session {
         };
         self.restore(snap);
         self.last_render = None;
+        self.last_probe_summary = None;
         self.temporal.reset();
         Ok(())
     }
@@ -230,6 +233,7 @@ impl Session {
         let Some(snap) = self.history.pop() else { return Err("nothing to undo".into()); };
         self.restore(snap);
         self.last_render = None;
+        self.last_probe_summary = None;
         self.temporal.reset();
         Ok(())
     }
@@ -239,6 +243,7 @@ impl Session {
         self.config = RenderConfig::default();
         self.vars.clear();
         self.last_render = None;
+        self.last_probe_summary = None;
         self.cached_bvh = None;
         self.cached_env = None;
         self.temporal.reset();
@@ -308,7 +313,105 @@ impl Session {
             return EvalResult { ok: false, summary, rendered: false };
         }
         self.last_render = Some(out);
+        self.last_probe_summary = None;
         EvalResult { ok, summary, rendered: true }
+    }
+
+    /// Move 37 Lazy Probe-First Evaluation (~1-2 ms, zero dense framebuffer!):
+    /// Runs `oracle::probe_audit()` over the cached BVH + IBL to validate all 9 `--strict` invariants
+    /// and compute closed-form `hint: ev`/`fill` diagnostics. Rolls back atomically on strict failure,
+    /// and leaves pixel materialization lazy until `export_png()` / `export_exr()` is called.
+    pub fn eval_probe(&mut self, code: &str, strict: bool) -> EvalResult {
+        let prev = self.snapshot();
+        self.history.push(prev.clone());
+        self.config.strict = strict;
+
+        let statements = merge_multiline_statements(code);
+        let mut did_render = false;
+        for stmt in &statements {
+            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+                if strict {
+                    self.restore(prev);
+                    self.history.pop();
+                }
+                return EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false };
+            }
+        }
+
+        let bvh = self.get_or_build_bvh();
+        let env = self.get_or_build_env();
+        let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
+        let ok = audit.strict_pass;
+        let summary = audit.format_summary(&self.scene, &self.config);
+        if !ok && strict {
+            self.restore(prev);
+            self.history.pop();
+            return EvalResult { ok: false, summary, rendered: false };
+        }
+        self.last_render = None;
+        self.last_probe_summary = Some(summary.clone());
+        EvalResult { ok, summary, rendered: false }
+    }
+
+    /// Evaluate a `Jolteon-Pipe` script and write PNG directly to `out_path`.
+    /// Automatically uses the constant-memory (`<32 MB`) streaming tiled PNG renderer for >2MP frames (e.g. 4K),
+    /// and the full-buffer cached renderer for <=2MP frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn eval_to_png_auto(&mut self, code: &str, strict: bool, out_path: &std::path::Path) -> Result<EvalResult, String> {
+        let prev = self.snapshot();
+        self.history.push(prev.clone());
+        self.config.strict = strict;
+
+        let statements = merge_multiline_statements(code);
+        let mut did_render = false;
+        for stmt in &statements {
+            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+                if strict {
+                    self.restore(prev);
+                    self.history.pop();
+                }
+                return Ok(EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false });
+            }
+        }
+
+        let px = self.config.width as u64 * self.config.height as u64;
+        let bvh = self.get_or_build_bvh();
+        let env = self.get_or_build_env();
+        if px > 2_000_000 {
+            let f = std::fs::File::create(out_path)
+                .map_err(|e| format!("create '{}': {e}", out_path.display()))?;
+            let writer = std::io::BufWriter::with_capacity(65_536, f);
+            let (audit, summary) = jolteon_cpu::render_scene_streaming_png(
+                &self.scene, &bvh, &env, &self.config, writer,
+            )?;
+            let ok = audit.strict_pass;
+            if !ok && strict {
+                let _ = std::fs::remove_file(out_path);
+                self.restore(prev);
+                self.history.pop();
+                return Ok(EvalResult { ok: false, summary, rendered: false });
+            }
+            self.last_render = None;
+            self.last_probe_summary = Some(summary.clone());
+            Ok(EvalResult { ok, summary, rendered: true })
+        } else {
+            let out = jolteon_cpu::render_scene_with_cache(
+                &self.scene, &bvh, &env, &self.config, &mut self.temporal,
+            );
+            let ok = out.audit.strict_pass;
+            let summary = out.summary.clone();
+            if !ok && strict {
+                self.restore(prev);
+                self.history.pop();
+                return Ok(EvalResult { ok: false, summary, rendered: false });
+            }
+            let png = encode_png_rgba(self.config.width, self.config.height, &out.rgba8);
+            std::fs::write(out_path, png)
+                .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+            self.last_render = Some(out);
+            self.last_probe_summary = None;
+            Ok(EvalResult { ok, summary, rendered: true })
+        }
     }
 
     /// Evaluate a `Jolteon-Pipe` script using a custom render backend (e.g. Tier 2 Metal GPU).
@@ -341,19 +444,25 @@ impl Session {
             return EvalResult { ok: false, summary, rendered: false };
         }
         self.last_render = Some(out);
+        self.last_probe_summary = None;
         EvalResult { ok, summary, rendered: true }
     }
 
-    /// Inspect current scene (renders if stale; optional `(u,v)` ray probe using cached BVH).
+    /// Inspect current scene (reuses cached render or lazy probe summary without forcing dense render;
+    /// optional `(u,v)` ray probe using cached BVH).
     pub fn inspect(&mut self, probe_uv: Option<(f32, f32)>) -> String {
-        if self.last_render.is_none() {
+        let mut text = if let Some(ref r) = self.last_render {
+            r.summary.clone()
+        } else if let Some(ref s) = self.last_probe_summary {
+            s.clone()
+        } else {
             let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
-            self.last_render = Some(jolteon_cpu::render_scene_with_cache(
-                &self.scene, &bvh, &env, &self.config, &mut self.temporal,
-            ));
-        }
-        let mut text = self.last_render.as_ref().unwrap().summary.clone();
+            let audit = jolteon_cpu::oracle::probe_audit(&self.scene, &bvh, &env, &self.config);
+            let s = audit.format_summary(&self.scene, &self.config);
+            self.last_probe_summary = Some(s.clone());
+            s
+        };
         if let Some((u, v)) = probe_uv {
             let bvh = self.get_or_build_bvh();
             let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
@@ -361,6 +470,28 @@ impl Session {
             text.push('\n');
         }
         text
+    }
+
+    /// Export current scene to PNG file, automatically streaming directly to disk for >2MP resolutions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let px = self.config.width as u64 * self.config.height as u64;
+        if px > 2_000_000 && self.last_render.is_none() {
+            let bvh = self.get_or_build_bvh();
+            let env = self.get_or_build_env();
+            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let writer = std::io::BufWriter::with_capacity(65_536, f);
+            let (_, summary) = jolteon_cpu::render_scene_streaming_png(
+                &self.scene, &bvh, &env, &self.config, writer,
+            )?;
+            self.last_probe_summary = Some(summary);
+            let n = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+            return Ok(n);
+        }
+        let b = self.export_png();
+        let n = b.len();
+        std::fs::write(path, b).map_err(|e| e.to_string())?;
+        Ok(n)
     }
 
     pub fn export_png(&mut self) -> Vec<u8> {

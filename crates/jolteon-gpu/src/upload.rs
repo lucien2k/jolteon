@@ -134,20 +134,22 @@ pub struct PackedSceneArrays {
 }
 
 pub fn pack_scene_for_gpu(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv) -> PackedSceneArrays {
-    // 1. Triangle shading attributes
+    // 1. Triangle shading attributes (fetched on demand from compact 28 B WorldTri!)
     let mut tri_shades = Vec::with_capacity(bvh.tris.len());
     for tri in &bvh.tris {
+        let ([n0, n1, n2], [uv0, uv1, uv2], [t0, t1, t2]) = tri.vertex_attrs(scene);
         let oid = scene.objects.get(tri.obj_idx as usize).map(|o| o.id).unwrap_or(1);
-        let packed_oid = oid | if tri.is_shadow_catcher { 1u32 << 31 } else { 0 };
+        let packed_oid = oid | if tri.is_shadow_catcher(scene) { 1u32 << 31 } else { 0 };
+        let gn = tri.geom_normal();
         tri_shades.push(GpuTriShade {
-            n0: [tri.n0.x, tri.n0.y, tri.n0.z, tri.uv0.x],
-            n1: [tri.n1.x, tri.n1.y, tri.n1.z, tri.uv0.y],
-            n2: [tri.n2.x, tri.n2.y, tri.n2.z, tri.uv1.x],
-            geom_n: [tri.geom_normal.x, tri.geom_normal.y, tri.geom_normal.z, tri.uv1.y],
-            t0: tri.t0,
-            t1: tri.t1,
-            t2: tri.t2,
-            uv2_meta: [tri.uv2.x, tri.uv2.y, f32::from_bits(tri.mat_idx), f32::from_bits(packed_oid)],
+            n0: [n0.x, n0.y, n0.z, uv0.x],
+            n1: [n1.x, n1.y, n1.z, uv0.y],
+            n2: [n2.x, n2.y, n2.z, uv1.x],
+            geom_n: [gn.x, gn.y, gn.z, uv1.y],
+            t0,
+            t1,
+            t2,
+            uv2_meta: [uv2.x, uv2.y, f32::from_bits(tri.mat_idx), f32::from_bits(packed_oid)],
         });
     }
 

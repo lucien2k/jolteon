@@ -7,7 +7,6 @@
 
 use crate::encode::decode_png_rgba;
 use crate::jpeg::decode_jpeg_rgba;
-use crate::sampler::parallel_for_chunks;
 use jolteon_ir::{
     CameraProjection, Light, Mat4, Material, MaterialTextures, Mesh, OpenPbrParams, Scene,
     SceneObject, Texture2D, UvTransform, Vec2, Vec3, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK,
@@ -69,11 +68,15 @@ pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str)
     }
 }
 
-/// Load a scene from a filesystem path (supports `.gltf` with external `.bin`/`.jpg`/`.png` resources!).
+/// Load a scene from a filesystem path (streams `.glb` chunks directly from disk without buffering the
+/// entire file in RAM; supports `.gltf` with external `.bin`/`.jpg`/`.png` resources!).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_scene_path(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
+    if ext == "glb" {
+        return load_glb_file(scene, path, alias);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
     if ext == "gltf" && !bytes.starts_with(b"glTF") {
         load_gltf_bytes(scene, &bytes, path.parent(), alias)
     } else {
@@ -272,7 +275,109 @@ fn load_gltf_bytes(
         }
     }
     let buf_refs: Vec<&[u8]> = owned_bufs.iter().map(|b| b.as_slice()).collect();
-    load_gltf_core(scene, &root, &buf_refs, base_dir, alias)
+    load_gltf_core(scene, &root, &BinSource::Slices(&buf_refs), base_dir, alias)
+}
+
+enum BinSource<'a> {
+    Slices(&'a [&'a [u8]]),
+    #[cfg(not(target_arch = "wasm32"))]
+    GlbFile {
+        file: std::sync::Mutex<std::fs::File>,
+        bin_off: u64,
+        bin_len: usize,
+    },
+}
+
+impl<'a> BinSource<'a> {
+    fn buf_len(&self, buf_i: usize) -> usize {
+        match self {
+            BinSource::Slices(s) => s.get(buf_i).map(|b| b.len()).unwrap_or(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            BinSource::GlbFile { bin_len, .. } => if buf_i == 0 { *bin_len } else { 0 },
+        }
+    }
+
+    fn read_range(&self, buf_i: usize, off: usize, len: usize) -> Option<std::borrow::Cow<'a, [u8]>> {
+        if len == 0 {
+            return Some(std::borrow::Cow::Borrowed(&[]));
+        }
+        match self {
+            BinSource::Slices(s) => {
+                let slice = s.get(buf_i).copied()?;
+                if off + len <= slice.len() {
+                    Some(std::borrow::Cow::Borrowed(&slice[off..off + len]))
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            BinSource::GlbFile { file, bin_off, bin_len } => {
+                use std::io::{Read, Seek, SeekFrom};
+                if buf_i != 0 || off + len > *bin_len {
+                    return None;
+                }
+                let mut f = file.lock().ok()?;
+                f.seek(SeekFrom::Start(*bin_off + off as u64)).ok()?;
+                let mut buf = vec![0u8; len];
+                f.read_exact(&mut buf).ok()?;
+                Some(std::borrow::Cow::Owned(buf))
+            }
+        }
+    }
+}
+
+/// Stream a `.glb` directly from disk: reads only the small JSON chunk + on-demand accessor/image
+/// byte ranges so a 70 MB `.glb` never sits in RAM simultaneously with decoded meshes & BVH4!
+#[cfg(not(target_arch = "wasm32"))]
+fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len < 20 {
+        return Err("glb: file too small".into());
+    }
+    let mut hdr = [0u8; 12];
+    f.read_exact(&mut hdr).map_err(|e| format!("glb header: {e}"))?;
+    if &hdr[0..4] != b"glTF" {
+        return Err("glb: invalid magic header".into());
+    }
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != 2 {
+        return Err(format!("glb: unsupported glTF version {version}"));
+    }
+
+    let mut pos = 12u64;
+    let mut json_bytes: Option<Vec<u8>> = None;
+    let mut bin_off = 0u64;
+    let mut bin_len = 0usize;
+    while pos + 8 <= file_len {
+        f.seek(SeekFrom::Start(pos)).map_err(|e| format!("glb seek: {e}"))?;
+        let mut ch = [0u8; 8];
+        if f.read_exact(&mut ch).is_err() { break; }
+        let clen = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as u64;
+        let ctype = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        pos += 8;
+        if pos + clen > file_len { break; }
+        match ctype {
+            0x4E4F_534A => {
+                let mut jb = vec![0u8; clen as usize];
+                f.read_exact(&mut jb).map_err(|e| format!("glb json: {e}"))?;
+                json_bytes = Some(jb);
+            }
+            0x004E_4942 => {
+                bin_off = pos;
+                bin_len = clen as usize;
+            }
+            _ => {}
+        }
+        pos += clen;
+    }
+    let jb = json_bytes.ok_or("glb: missing JSON chunk")?;
+    let json_str = std::str::from_utf8(&jb).map_err(|_| "glb: invalid utf8 JSON")?;
+    let root = parse_json(json_str)?;
+    drop(jb);
+    let src = BinSource::GlbFile { file: std::sync::Mutex::new(f), bin_off, bin_len };
+    load_gltf_core(scene, &root, &src, path.parent(), alias)
 }
 
 pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
@@ -300,13 +405,14 @@ pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usiz
     let json_str = std::str::from_utf8(json_slice.ok_or("glb: missing JSON chunk")?)
         .map_err(|_| "glb: invalid utf8 JSON")?;
     let root = parse_json(json_str)?;
-    load_gltf_core(scene, &root, &[bin_slice], None, alias)
+    let slices = [bin_slice];
+    load_gltf_core(scene, &root, &BinSource::Slices(&slices), None, alias)
 }
 
-fn load_gltf_core(
+fn load_gltf_core<'a>(
     scene: &mut Scene,
     root: &JVal,
-    buffers: &[&[u8]],
+    bin_src: &BinSource<'a>,
     base_dir: Option<&std::path::Path>,
     alias: &str,
 ) -> Result<Vec<usize>, String> {
@@ -315,11 +421,11 @@ fn load_gltf_core(
     let images = root.get("images").and_then(|v| v.as_arr()).unwrap_or(&[]);
     let textures_j = root.get("textures").and_then(|v| v.as_arr()).unwrap_or(&[]);
 
-    // 1. Resolve & decode PNG/JPEG images (bufferView, data: URI, or external files) in parallel across all CPU cores
+    // 1. Resolve & decode PNG/JPEG images (bufferView, data: URI, or external files)
     let mut gltf_tex_to_scene: Vec<Option<u32>> = vec![None; textures_j.len()];
-    enum ImgSource<'a> {
+    enum ImgSource {
         None,
-        Slice(&'a [u8]),
+        BufRange(usize, usize, usize),
         Owned(Vec<u8>),
         #[cfg(not(target_arch = "wasm32"))]
         File(std::path::PathBuf),
@@ -331,9 +437,8 @@ fn load_gltf_core(
                 let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
                 let off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
                 let len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
-                let slice = buffers.get(buf_i).copied().unwrap_or(&[]);
-                if off + len <= slice.len() {
-                    img_sources.push(ImgSource::Slice(&slice[off..off + len]));
+                if off + len <= bin_src.buf_len(buf_i) {
+                    img_sources.push(ImgSource::BufRange(buf_i, off, len));
                     continue;
                 }
             }
@@ -357,24 +462,88 @@ fn load_gltf_core(
     #[cfg(target_arch = "wasm32")]
     let _ = base_dir;
 
+    // Decode images in bounded batches (max 2 concurrent) + box-filter cap >1024px to keep peak RSS low!
+    fn downscale_rgba_cap(mut w: u32, mut h: u32, mut rgba: Vec<u8>, max_dim: u32) -> (u32, u32, Vec<u8>) {
+        while w > max_dim || h > max_dim {
+            let nw = (w / 2).max(1);
+            let nh = (h / 2).max(1);
+            let mut out = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                let sy0 = (y * 2).min(h - 1) as usize;
+                let sy1 = (y * 2 + 1).min(h - 1) as usize;
+                for x in 0..nw {
+                    let sx0 = (x * 2).min(w - 1) as usize;
+                    let sx1 = (x * 2 + 1).min(w - 1) as usize;
+                    let i00 = (sy0 * w as usize + sx0) * 4;
+                    let i10 = (sy0 * w as usize + sx1) * 4;
+                    let i01 = (sy1 * w as usize + sx0) * 4;
+                    let i11 = (sy1 * w as usize + sx1) * 4;
+                    let o = (y * nw + x) as usize * 4;
+                    for c in 0..4 {
+                        let sum = rgba[i00 + c] as u32 + rgba[i10 + c] as u32 + rgba[i01 + c] as u32 + rgba[i11 + c] as u32;
+                        out[o + c] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+            w = nw;
+            h = nh;
+            rgba = out;
+        }
+        (w, h, rgba)
+    }
+
     let mut decoded_images: Vec<Option<(u32, u32, std::sync::Arc<Vec<u8>>)>> = vec![None; images.len()];
     let dec_ptr = decoded_images.as_mut_ptr() as usize;
-    parallel_for_chunks(images.len(), |img_i| {
+    let decode_one = |img_i: usize| {
         let dec = match &img_sources[img_i] {
-            ImgSource::Slice(s) => decode_image_rgba(s).ok(),
+            ImgSource::BufRange(bi, off, len) => {
+                bin_src.read_range(*bi, *off, *len).and_then(|b| decode_image_rgba(&b).ok())
+            }
             ImgSource::Owned(v) => decode_image_rgba(v).ok(),
             #[cfg(not(target_arch = "wasm32"))]
             ImgSource::File(p) => std::fs::read(p).ok().and_then(|b| decode_image_rgba(&b).ok()),
             ImgSource::None => None,
         };
         if let Some((w, h, rgba)) = dec {
-            // SAFETY: each chunk `img_i` exclusively writes `decoded_images[img_i]`.
+            let (cw, ch, crgba) = downscale_rgba_cap(w, h, rgba, 1024);
+            // SAFETY: each index `img_i` exclusively writes `decoded_images[img_i]`.
             unsafe {
                 *(dec_ptr as *mut Option<(u32, u32, std::sync::Arc<Vec<u8>>)>).add(img_i) =
-                    Some((w, h, std::sync::Arc::new(rgba)));
+                    Some((cw, ch, std::sync::Arc::new(crgba)));
             }
         }
-    });
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        for img_i in 0..images.len() { decode_one(img_i); }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Decode sequentially when compressed image payload > 2 MB (e.g. multi-2K PNG glTFs) so
+        // only ONE full-resolution PNG inflate buffer is ever resident at a time!
+        let total_img_bytes: usize = img_sources.iter().map(|s| match s {
+            ImgSource::BufRange(_, _, len) => *len,
+            ImgSource::Owned(b) => b.len(),
+            ImgSource::File(p) => std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
+            ImgSource::None => 0,
+        }).sum();
+        if total_img_bytes > 2_000_000 || images.len() <= 1 {
+            for img_i in 0..images.len() { decode_one(img_i); }
+        } else {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let threads = images.len().min(2);
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= images.len() { break; }
+                        decode_one(i);
+                    });
+                }
+            });
+        }
+    }
     // Drop raw owned image buffers immediately now that decode is complete.
     drop(img_sources);
 
@@ -541,21 +710,24 @@ fn load_gltf_core(
         mat_map.push(scene.add_material(mat));
     }
 
-    // Helper to read typed accessor slices from `buffers[bv.buffer]`
+    // Helper to read typed accessor slices on demand from `bin_src` (zero full-file buffer for disk `.glb`!)
     let read_accessor_f32 = |acc_idx: usize, comps: usize| -> Vec<f32> {
         let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
         let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        if count == 0 { return Vec::new(); }
         let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
         let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
         let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
-        let bin_slice = buffers.get(buf_i).copied().unwrap_or(&[]);
         let bv_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
         let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
         let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(comps * 4);
         let base = bv_off + acc_off;
+        let byte_len = (count - 1) * stride + comps * 4;
+        let Some(raw) = bin_src.read_range(buf_i, base, byte_len) else { return Vec::new(); };
+        let bin_slice: &[u8] = &raw;
         let mut out = Vec::with_capacity(count * comps);
         for k in 0..count {
-            let p = base + k * stride;
+            let p = k * stride;
             if p + comps * 4 > bin_slice.len() { break; }
             for c in 0..comps {
                 let o = p + c * 4;
@@ -568,21 +740,24 @@ fn load_gltf_core(
     let read_indices = |acc_idx: usize| -> Vec<u32> {
         let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
         let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        if count == 0 { return Vec::new(); }
         let comp_type = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5125);
         let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
         let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
         let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
-        let bin_slice = buffers.get(buf_i).copied().unwrap_or(&[]);
         let base = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0)
             + acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let elem_bytes = match comp_type { 5121 => 1usize, 5123 => 2, _ => 4 };
+        let Some(raw) = bin_src.read_range(buf_i, base, count * elem_bytes) else { return Vec::new(); };
+        let bin_slice: &[u8] = &raw;
         let mut out = Vec::with_capacity(count);
         match comp_type {
             5121 => { // u8
-                for k in 0..count { if base + k < bin_slice.len() { out.push(bin_slice[base + k] as u32); } }
+                for k in 0..count { if k < bin_slice.len() { out.push(bin_slice[k] as u32); } }
             }
             5123 => { // u16
                 for k in 0..count {
-                    let o = base + k * 2;
+                    let o = k * 2;
                     if o + 2 <= bin_slice.len() {
                         out.push(u16::from_le_bytes([bin_slice[o], bin_slice[o + 1]]) as u32);
                     }
@@ -590,7 +765,7 @@ fn load_gltf_core(
             }
             _ => { // u32 (5125)
                 for k in 0..count {
-                    let o = base + k * 4;
+                    let o = k * 4;
                     if o + 4 <= bin_slice.len() {
                         out.push(u32::from_le_bytes([bin_slice[o], bin_slice[o + 1], bin_slice[o + 2], bin_slice[o + 3]]));
                     }
@@ -607,7 +782,36 @@ fn load_gltf_core(
         let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut mesh = Mesh { name: if mname.is_empty() { format!("{alias}_{mi}") } else { mname.clone() }, ..Mesh::default() };
 
-        for prim in mj.get("primitives").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+        // Pre-compute exact vertex & triangle counts so Vecs never double on multi-million-tri assets!
+        let prims = mj.get("primitives").and_then(|v| v.as_arr()).unwrap_or(&[]);
+        let mut est_v = 0usize;
+        let mut est_t = 0usize;
+        let mut has_any_uv = false;
+        let mut has_any_tan = false;
+        for prim in prims {
+            if let Some(attrs) = prim.get("attributes") {
+                if let Some(pa) = attrs.get("POSITION").and_then(|v| v.as_usize()) {
+                    let vc = accessors.get(pa).and_then(|a| a.get("count")).and_then(|v| v.as_usize()).unwrap_or(0);
+                    est_v += vc;
+                    if let Some(ia) = prim.get("indices").and_then(|v| v.as_usize()) {
+                        est_t += accessors.get(ia).and_then(|a| a.get("count")).and_then(|v| v.as_usize()).unwrap_or(0) / 3;
+                    } else {
+                        est_t += vc / 3;
+                    }
+                }
+                if attrs.get("TEXCOORD_0").is_some() { has_any_uv = true; }
+                if attrs.get("TANGENT").is_some() { has_any_tan = true; }
+            }
+        }
+        mesh.positions.reserve_exact(est_v);
+        mesh.normals.reserve_exact(est_v);
+        if has_any_uv { mesh.uvs.reserve_exact(est_v); }
+        if has_any_tan { mesh.tangents.reserve_exact(est_v); }
+        mesh.indices.reserve_exact(est_t);
+        mesh.tri_materials.reserve_exact(est_t);
+
+        let mut any_uv = false;
+        for prim in prims {
             let Some(attrs) = prim.get("attributes") else { continue };
             let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_usize()) else { continue };
             let pos_raw = read_accessor_f32(pos_acc, 3);
@@ -616,6 +820,7 @@ fn load_gltf_core(
             let nrm_raw = attrs.get("NORMAL").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 3)).unwrap_or_default();
             let uv_raw = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 2)).unwrap_or_default();
             let tan_raw = attrs.get("TANGENT").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 4)).unwrap_or_default();
+            if !uv_raw.is_empty() { any_uv = true; }
 
             let base_v = mesh.positions.len() as u32;
             for v in 0..v_count {
@@ -625,10 +830,15 @@ fn load_gltf_core(
                 } else {
                     mesh.normals.push(Vec3::Y);
                 }
-                if uv_raw.len() >= (v + 1) * 2 {
-                    mesh.uvs.push(Vec2::new(uv_raw[v * 2], uv_raw[v * 2 + 1]));
-                } else {
-                    mesh.uvs.push(Vec2::ZERO);
+                if any_uv {
+                    if mesh.uvs.len() < base_v as usize + v {
+                        mesh.uvs.resize(base_v as usize + v, Vec2::ZERO);
+                    }
+                    if uv_raw.len() >= (v + 1) * 2 {
+                        mesh.uvs.push(Vec2::new(uv_raw[v * 2], uv_raw[v * 2 + 1]));
+                    } else {
+                        mesh.uvs.push(Vec2::ZERO);
+                    }
                 }
                 if tan_raw.len() >= (v + 1) * 4 {
                     mesh.tangents.push([tan_raw[v * 4], tan_raw[v * 4 + 1], tan_raw[v * 4 + 2], tan_raw[v * 4 + 3]]);

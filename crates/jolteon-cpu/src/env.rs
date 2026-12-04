@@ -180,6 +180,23 @@ impl BakedEnv {
         c0.lerp(c1, t)
     }
 
+    /// Fast Real-Time specular IBL (single nearest mip; falls back to L2 SH for very rough surfaces >= 0.85).
+    #[inline]
+    pub fn eval_specular_ibl_fast(&self, r_dir: Vec3, roughness: f32) -> Vec3 {
+        if roughness >= 0.85 {
+            return self.eval_irradiance_sh(r_dir) * INV_PI;
+        }
+        let d = r_dir.normalize();
+        let phi = d.y.atan2(d.x) + self.rotation_rad;
+        let u = phi * (1.0 / TAU);
+        let u = u - u.floor();
+        let v = d.z.clamp(-1.0, 1.0).acos() * INV_PI;
+        let max_mip = self.spec_mips.len().saturating_sub(1);
+        let m = ((roughness.clamp(0.0, 1.0) * max_mip as f32 + 0.5) as usize).min(max_mip);
+        let (wm, hm, ref pm) = self.spec_mips[m];
+        sample_equirect(pm, wm, hm, u, v)
+    }
+
     /// Importance-sample the environment map via 2D Piecewise-Constant CDF -> `(dir, radiance, pdf)`.
     pub fn sample(&self, u: Vec2) -> (Vec3, Vec3, f32) {
         if self.total_weight <= 0.0 {
@@ -216,14 +233,18 @@ impl BakedEnv {
 
 #[inline]
 fn sample_equirect(pix: &[Vec3], w: usize, h: usize, u: f32, v: f32) -> Vec3 {
-    let fx = u.rem_euclid(1.0) * w as f32 - 0.5;
+    let uf = u - u.floor();
+    let fx = uf * w as f32 - 0.5;
     let fy = v.clamp(0.0, 0.99999) * h as f32 - 0.5;
-    let x0 = (fx.floor() as i32).rem_euclid(w as i32) as usize;
-    let x1 = (x0 + 1) % w;
-    let y0 = (fy.floor() as i32).clamp(0, h as i32 - 1) as usize;
+    let flx = fx.floor();
+    let fly = fy.floor();
+    let ix0 = flx as i32;
+    let x0 = if ix0 < 0 { w - 1 } else if (ix0 as usize) >= w { 0 } else { ix0 as usize };
+    let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
+    let y0 = (fly as i32).clamp(0, h as i32 - 1) as usize;
     let y1 = (y0 + 1).min(h - 1);
-    let tx = fx - fx.floor();
-    let ty = fy - fy.floor();
+    let tx = fx - flx;
+    let ty = fy - fly;
     let c00 = pix[y0 * w + x0];
     let c10 = pix[y0 * w + x1];
     let c01 = pix[y1 * w + x0];

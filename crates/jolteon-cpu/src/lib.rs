@@ -76,7 +76,7 @@ pub fn render_scene_with_cache(
             let mut buf = history
                 .scratch_buf
                 .take()
-                .unwrap_or_else(|| postfx::RenderBuffers::new(rw, rh, scene.lights.len()));
+                .unwrap_or_else(|| postfx::RenderBuffers::new_realtime(rw, rh, scene.lights.len()));
             for _ in 0..frames {
                 realtime::render_realtime_frame_into(
                     &mut buf, scene, bvh, baked_env, &rt_cfg, history, use_taa,
@@ -119,16 +119,16 @@ pub fn render_scene_with_cache(
     #[cfg(target_arch = "wasm32")]
     let elapsed_ms = 0.0;
 
-    // Audit uses buffers dimensions (matches rgba8 when scale=1.0; if scaled, build scaled audit cfg)
+    // Audit uses buffers dimensions (avoid cloning rgba8 when scale=1.0!)
     let mut audit_cfg = *cfg;
-    let audit_rgba = if buffers.width != cfg.width || buffers.height != cfg.height {
+    let audit = if buffers.width != cfg.width || buffers.height != cfg.height {
         audit_cfg.width = buffers.width;
         audit_cfg.height = buffers.height;
-        postfx::resolve_to_rgba8(&buffers, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg)
+        let scaled_rgba = postfx::resolve_to_rgba8(&buffers, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg);
+        oracle::audit_render(scene, bvh, &buffers, &scaled_rgba, &audit_cfg, elapsed_ms)
     } else {
-        rgba8.clone()
+        oracle::audit_render(scene, bvh, &buffers, &rgba8, &audit_cfg, elapsed_ms)
     };
-    let audit = oracle::audit_render(scene, bvh, &buffers, &audit_rgba, &audit_cfg, elapsed_ms);
     let summary = audit.format_summary(scene, cfg);
 
     RenderOutput { buffers, rgba8, audit, summary }
@@ -152,7 +152,7 @@ pub fn render_realtime_step(
     let mut buf = history
         .scratch_buf
         .take()
-        .unwrap_or_else(|| postfx::RenderBuffers::new(rw, rh, scene.lights.len()));
+        .unwrap_or_else(|| postfx::RenderBuffers::new_realtime(rw, rh, scene.lights.len()));
     realtime::render_realtime_frame_into(&mut buf, scene, bvh, baked_env, &rt_cfg, history, use_taa);
     let mut rgba8 = postfx::resolve_to_rgba8(
         &buf,
@@ -216,4 +216,239 @@ pub fn render_contact_sheet(scene: &Scene, cfg: &RenderConfig, kind: &str) -> Re
     }
 
     Ok(encode::compose_contact_sheet(&tiles, tile_w, tile_h, cols, rows))
+}
+
+/// Constant-memory (`<32 MB` peak RSS at 4K `3840×2160`!) tiled streaming renderer + streaming PNG encoder.
+/// Renders 64-row horizontal bands in parallel across CPU cores, tonemaps + dithers per band,
+/// streams Paeth+fixed-Huffman `IDAT` chunks directly to `writer`, and evaluates all 9 `--strict`
+/// invariants via `StreamingAuditAccum` without allocating full-frame AOV or RGBA8 buffers.
+pub fn render_scene_streaming_png<W: std::io::Write>(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    baked_env: &env::BakedEnv,
+    cfg: &RenderConfig,
+    writer: W,
+) -> Result<(oracle::RenderAudit, String), String> {
+    use crate::bsdf::{intersect_closest_alpha, SurfacePoint};
+    use crate::postfx::fast_linear_to_srgb;
+    use crate::sampler::{interleaved_gradient_noise, parallel_for_chunks};
+    use jolteon_ir::{CameraProjection, Ray, Vec3, INV_PI, LOBE_ALPHA_MASK, PI};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = std::time::Instant::now();
+
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let wf = w as f32;
+    let hf = h as f32;
+    let aspect = wf / hf.max(1.0);
+    let (cam_r, cam_u, cam_f) = scene.camera.basis();
+    let half_h = (scene.camera.fov_y_deg * 0.5 * PI / 180.0).tan();
+    let half_w = half_h * aspect;
+    let has_alpha_mask = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+
+    // Optional coarse 64x64 probe for auto-exposure without allocating a full framebuffer
+    let exp_scale = if cfg.auto_exposure {
+        let mut probe_lums = Vec::with_capacity(64 * 64);
+        for py in 0..64usize {
+            let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / 64.0) + 2.0 * scene.camera.shift_y;
+            for px in 0..64usize {
+                let ndc_x = 2.0 * ((px as f32 + 0.5) / 64.0) - 1.0 + 2.0 * scene.camera.shift_x;
+                let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                let ray = Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far);
+                let col = if let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) {
+                    let tri = &bvh.tris[hit.tri_idx as usize];
+                    let pos = ray.at(hit.t);
+                    let (n, uv, tan) = tri.interp_shading(scene, hit.u, hit.v);
+                    let gn = tri.geom_normal();
+                    let sp = SurfacePoint::resolve(&scene.materials[tri.mat_idx as usize], &scene.textures, pos, gn, n, tan, uv, ray.dir.dot(gn) <= 0.0);
+                    baked_env.eval_irradiance_sh(sp.shading_n) * sp.base_color * INV_PI + sp.emission
+                } else {
+                    baked_env.eval_dir(ray.dir)
+                };
+                probe_lums.push(col);
+            }
+        }
+        postfx::compute_auto_exposure_scale(&probe_lums) * 2.0f32.powf(cfg.exposure_ev)
+    } else {
+        2.0f32.powf(cfg.exposure_ev)
+    };
+
+    let mut png = encode::StreamPngEncoder::new(writer, cfg.width, cfg.height)
+        .map_err(|e| format!("stream png init: {e}"))?;
+    let mut audit_acc = oracle::StreamingAuditAccum::new(cfg.width, cfg.height, scene.lights.len());
+
+    const BAND_H: usize = 64;
+    let band_cap = w * BAND_H;
+    let mut band_beauty = vec![Vec3::ZERO; band_cap];
+    let mut band_alpha = vec![1.0f32; band_cap];
+    let mut band_obj_id = vec![0u32; band_cap];
+    let mut band_rgba = vec![0u8; band_cap * 4];
+    let mut total_conv = 0u64;
+
+    let mut y0 = 0usize;
+    while y0 < h {
+        let y1 = (y0 + BAND_H).min(h);
+        let bh = y1 - y0;
+        let npx = bh * w;
+
+        if cfg.engine == RenderEngineKind::Path {
+            path_cycles::render_path_cycles_band(
+                scene,
+                bvh,
+                baked_env,
+                cfg,
+                y0,
+                y1,
+                &mut band_beauty[..npx],
+                &mut band_alpha[..npx],
+                &mut band_obj_id[..npx],
+                &mut audit_acc.light_energy,
+                &mut audit_acc.env_energy,
+                &mut audit_acc.shadow_hits,
+                &mut audit_acc.shadow_tests,
+                &mut total_conv,
+            );
+            // Tonemap band rows in parallel
+            let b_ptr = band_beauty.as_ptr() as usize;
+            let a_ptr = band_alpha.as_ptr() as usize;
+            let o_ptr = band_obj_id.as_ptr() as usize;
+            let r_ptr = band_rgba.as_mut_ptr() as usize;
+            parallel_for_chunks(bh, |dy| {
+                let py = y0 + dy;
+                let off = dy * w;
+                let b_row = unsafe { std::slice::from_raw_parts((b_ptr as *const Vec3).add(off), w) };
+                let a_row = unsafe { std::slice::from_raw_parts((a_ptr as *const f32).add(off), w) };
+                let o_row = unsafe { std::slice::from_raw_parts((o_ptr as *const u32).add(off), w) };
+                let r_row = unsafe { std::slice::from_raw_parts_mut((r_ptr as *mut u8).add(off * 4), w * 4) };
+                for px in 0..w {
+                    let raw = b_row[px];
+                    let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
+                    let mapped = postfx::apply_tonemap(lin, cfg.tonemap);
+                    let d1 = interleaved_gradient_noise(px as u32, py as u32);
+                    let d2 = interleaved_gradient_noise(px as u32 + 17, py as u32 + 31);
+                    let dither = (d1 - d2) * (0.5 / 255.0);
+                    let r = (fast_linear_to_srgb(mapped.x) + dither).clamp(0.0, 1.0);
+                    let g = (fast_linear_to_srgb(mapped.y) + dither).clamp(0.0, 1.0);
+                    let b = (fast_linear_to_srgb(mapped.z) + dither).clamp(0.0, 1.0);
+                    let a = if cfg.transparent_bg && o_row[px] == 0 { 0.0 } else { a_row[px].clamp(0.0, 1.0) };
+                    let o = px * 4;
+                    r_row[o] = (r * 255.0 + 0.5) as u8;
+                    r_row[o + 1] = (g * 255.0 + 0.5) as u8;
+                    r_row[o + 2] = (b * 255.0 + 0.5) as u8;
+                    r_row[o + 3] = (a * 255.0 + 0.5) as u8;
+                }
+            });
+        } else {
+            // Fast / Realtime unified BVH4 ray-shaded streaming band (zero shadow map, zero V-buffer!)
+            use std::sync::Mutex;
+            let b_ptr = band_beauty.as_mut_ptr() as usize;
+            let a_ptr = band_alpha.as_mut_ptr() as usize;
+            let o_ptr = band_obj_id.as_mut_ptr() as usize;
+            let r_ptr = band_rgba.as_mut_ptr() as usize;
+            let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64)>::new());
+
+            parallel_for_chunks(bh, |dy| {
+                let py = y0 + dy;
+                let off = dy * w;
+                let b_row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(off), w) };
+                let a_row = unsafe { std::slice::from_raw_parts_mut((a_ptr as *mut f32).add(off), w) };
+                let o_row = unsafe { std::slice::from_raw_parts_mut((o_ptr as *mut u32).add(off), w) };
+                let r_row = unsafe { std::slice::from_raw_parts_mut((r_ptr as *mut u8).add(off * 4), w * 4) };
+                let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / hf) + 2.0 * scene.camera.shift_y;
+
+                let mut row_l = vec![0.0f64; scene.lights.len()];
+                let mut row_env = 0.0f64;
+                let mut sh_hits = 0u64;
+                let mut sh_tests = 0u64;
+
+                for px in 0..w {
+                    let ndc_x = 2.0 * ((px as f32 + 0.5) / wf) - 1.0 + 2.0 * scene.camera.shift_x;
+                    let ray = match scene.camera.projection {
+                        CameraProjection::Perspective => {
+                            let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                            Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far)
+                        }
+                        CameraProjection::Orthographic { ortho_scale } => {
+                            let hw = ortho_scale * 0.5;
+                            let hh = hw / aspect.max(0.01);
+                            let origin = scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh);
+                            Ray::new(origin, cam_f, scene.camera.z_near, scene.camera.z_far)
+                        }
+                    };
+
+                    let (col, alpha, oid) = if let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) {
+                        let (c, oid, _, _, _) = realtime::shade_bvh_hit_fast(
+                            scene, bvh, baked_env, &ray, hit, 0, 0.5, 0,
+                            &mut row_l, &mut row_env, &mut sh_hits, &mut sh_tests,
+                        );
+                        (c, 1.0, oid)
+                    } else {
+                        let bg = baked_env.eval_dir(ray.dir);
+                        row_env += bg.luminance() as f64;
+                        (bg, if cfg.transparent_bg { 0.0 } else { 1.0 }, 0)
+                    };
+
+                    b_row[px] = col;
+                    a_row[px] = alpha;
+                    o_row[px] = oid;
+
+                    let lin = if col.is_finite() { col * exp_scale } else { Vec3::ZERO };
+                    let mapped = postfx::apply_tonemap(lin, cfg.tonemap);
+                    let d1 = interleaved_gradient_noise(px as u32, py as u32);
+                    let d2 = interleaved_gradient_noise(px as u32 + 17, py as u32 + 31);
+                    let dither = (d1 - d2) * (0.5 / 255.0);
+                    let r = (fast_linear_to_srgb(mapped.x) + dither).clamp(0.0, 1.0);
+                    let g = (fast_linear_to_srgb(mapped.y) + dither).clamp(0.0, 1.0);
+                    let b = (fast_linear_to_srgb(mapped.z) + dither).clamp(0.0, 1.0);
+                    let o = px * 4;
+                    r_row[o] = (r * 255.0 + 0.5) as u8;
+                    r_row[o + 1] = (g * 255.0 + 0.5) as u8;
+                    r_row[o + 2] = (b * 255.0 + 0.5) as u8;
+                    r_row[o + 3] = (alpha * 255.0 + 0.5) as u8;
+                }
+                stats.lock().unwrap().push((row_l, row_env, sh_hits, sh_tests));
+            });
+
+            for (rl, re, sh, st) in stats.into_inner().unwrap() {
+                for (a, b) in audit_acc.light_energy.iter_mut().zip(rl) { *a += b; }
+                audit_acc.env_energy += re;
+                audit_acc.shadow_hits += sh;
+                audit_acc.shadow_tests += st;
+            }
+        }
+
+        // Stream band scanlines directly to PNG writer and constant-memory audit accumulator
+        for dy in 0..bh {
+            let off = dy * w;
+            let row_rgba = &band_rgba[off * 4..(off + w) * 4];
+            png.write_row(row_rgba).map_err(|e| format!("stream png row: {e}"))?;
+            audit_acc.push_row(
+                y0 + dy,
+                &band_beauty[off..off + w],
+                row_rgba,
+                &band_obj_id[off..off + w],
+            );
+        }
+
+        y0 = y1;
+    }
+
+    png.finish().map_err(|e| format!("stream png finish: {e}"))?;
+
+    if cfg.engine == RenderEngineKind::Path {
+        audit_acc.converged_pct = 100.0 * total_conv as f32 / (w * h).max(1) as f32;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let elapsed_ms = 0.0;
+
+    let audit = audit_acc.finalize(scene, bvh, cfg, elapsed_ms);
+    let summary = audit.format_summary(scene, cfg);
+    Ok((audit, summary))
 }

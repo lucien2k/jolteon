@@ -10,17 +10,178 @@ const EMPTY_CHILD: u32 = u32::MAX;
 /// Conservative slab tmax inflation `1 + 3 * gamma(3)` for watertight AABB traversal (Woop 2013).
 const SLAB_PAD: f32 = 1.000_000_6;
 
-/// World-space flattened triangle payload for zero-overhead shading & intersection.
+#[inline(always)]
+fn oct_encode_normal(n: Vec3) -> [i16; 2] {
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    let inv = if l1 > 1e-12 { 1.0 / l1 } else { 0.0 };
+    let mut x = n.x * inv;
+    let mut y = n.y * inv;
+    if n.z < 0.0 {
+        let ox = (1.0 - y.abs()).copysign(x);
+        let oy = (1.0 - x.abs()).copysign(y);
+        x = ox;
+        y = oy;
+    }
+    [
+        (x.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+        (y.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+    ]
+}
+
+#[inline(always)]
+fn oct_decode_normal(o: [i16; 2]) -> Vec3 {
+    let x = o[0] as f32 * (1.0 / 32767.0);
+    let y = o[1] as f32 * (1.0 / 32767.0);
+    let z = 1.0 - x.abs() - y.abs();
+    let (rx, ry) = if z < 0.0 {
+        ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y))
+    } else {
+        (x, y)
+    };
+    Vec3::new(rx, ry, z).normalize()
+}
+
+/// Ultra-compact 16-byte indexed triangle reference (10.5× smaller than the legacy 168 B struct!).
+/// Stores octahedral-encoded geometric normal `[i16; 2]`; vertex positions/normals/UVs/tangents
+/// are fetched on demand from `Scene::meshes` ONLY on ray hits.
 #[derive(Clone, Copy, Debug)]
 pub struct WorldTri {
-    pub p0: Vec3, pub p1: Vec3, pub p2: Vec3,
-    pub n0: Vec3, pub n1: Vec3, pub n2: Vec3,
-    pub uv0: Vec2, pub uv1: Vec2, pub uv2: Vec2,
-    pub t0: [f32; 4], pub t1: [f32; 4], pub t2: [f32; 4],
-    pub geom_normal: Vec3,
     pub obj_idx: u32,
+    pub local_tri_idx: u32,
     pub mat_idx: u32,
-    pub is_shadow_catcher: bool,
+    pub geom_n_oct: [i16; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<WorldTri>() == 16);
+
+impl WorldTri {
+    #[inline(always)]
+    pub fn geom_normal(&self) -> Vec3 {
+        oct_decode_normal(self.geom_n_oct)
+    }
+
+    #[inline(always)]
+    pub fn is_shadow_catcher(&self, scene: &Scene) -> bool {
+        scene.objects[self.obj_idx as usize].is_shadow_catcher
+    }
+    #[inline(always)]
+    pub fn positions(&self, scene: &Scene) -> (Vec3, Vec3, Vec3) {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let m = obj.transform;
+        (
+            m.transform_point(mesh.positions[i0 as usize]),
+            m.transform_point(mesh.positions[i1 as usize]),
+            m.transform_point(mesh.positions[i2 as usize]),
+        )
+    }
+
+    #[inline(always)]
+    pub fn interp_uv(&self, scene: &Scene, u: f32, v: f32) -> Vec2 {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let wb = (1.0 - u - v).max(0.0);
+        let uv0 = mesh.uvs.get(i0 as usize).copied().unwrap_or(Vec2::ZERO);
+        let uv1 = mesh.uvs.get(i1 as usize).copied().unwrap_or(Vec2::ZERO);
+        let uv2 = mesh.uvs.get(i2 as usize).copied().unwrap_or(Vec2::ZERO);
+        Vec2::new(
+            uv0.x * wb + uv1.x * u + uv2.x * v,
+            uv0.y * wb + uv1.y * u + uv2.y * v,
+        )
+    }
+
+    /// Fast world-space shading normal + UV fetch (skips tangent fetch/transform when no normal map is used).
+    #[inline]
+    pub fn interp_normal_uv(&self, scene: &Scene, u: f32, v: f32) -> (Vec3, Vec2) {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
+        let wb = (1.0 - u - v).max(0.0);
+        let interp_n = match (mesh.normals.get(i0), mesh.normals.get(i1), mesh.normals.get(i2)) {
+            (Some(&n0), Some(&n1), Some(&n2)) => {
+                Mat4::transform_normal_with_inv(obj.inv_transform, n0 * wb + n1 * u + n2 * v)
+            }
+            _ => self.geom_normal(),
+        };
+        let uv = if mesh.uvs.is_empty() {
+            Vec2::ZERO
+        } else {
+            let uv0 = mesh.uvs.get(i0).copied().unwrap_or(Vec2::ZERO);
+            let uv1 = mesh.uvs.get(i1).copied().unwrap_or(Vec2::ZERO);
+            let uv2 = mesh.uvs.get(i2).copied().unwrap_or(Vec2::ZERO);
+            Vec2::new(uv0.x * wb + uv1.x * u + uv2.x * v, uv0.y * wb + uv1.y * u + uv2.y * v)
+        };
+        (interp_n, uv)
+    }
+
+    /// Fetch and interpolate world-space shading normal, UV, and tangent on demand for a hit triangle.
+    #[inline]
+    pub fn interp_shading(&self, scene: &Scene, u: f32, v: f32) -> (Vec3, Vec2, [f32; 4]) {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
+        let wb = (1.0 - u - v).max(0.0);
+
+        let inv_m = obj.inv_transform;
+        let local_n = match (mesh.normals.get(i0), mesh.normals.get(i1), mesh.normals.get(i2)) {
+            (Some(&n0), Some(&n1), Some(&n2)) => n0 * wb + n1 * u + n2 * v,
+            _ => return (self.geom_normal(), self.interp_uv(scene, u, v), [1.0, 0.0, 0.0, 1.0]),
+        };
+        let interp_n = Mat4::transform_normal_with_inv(inv_m, local_n);
+
+        let uv0 = mesh.uvs.get(i0).copied().unwrap_or(Vec2::ZERO);
+        let uv1 = mesh.uvs.get(i1).copied().unwrap_or(Vec2::ZERO);
+        let uv2 = mesh.uvs.get(i2).copied().unwrap_or(Vec2::ZERO);
+        let uv = Vec2::new(
+            uv0.x * wb + uv1.x * u + uv2.x * v,
+            uv0.y * wb + uv1.y * u + uv2.y * v,
+        );
+
+        let tan = match (mesh.tangents.get(i0), mesh.tangents.get(i1), mesh.tangents.get(i2)) {
+            (Some(&t0), Some(&t1), Some(&t2)) => {
+                let lt = Vec3::new(
+                    t0[0] * wb + t1[0] * u + t2[0] * v,
+                    t0[1] * wb + t1[1] * u + t2[1] * v,
+                    t0[2] * wb + t1[2] * u + t2[2] * v,
+                );
+                let wt = obj.transform.transform_vector(lt).normalize();
+                [wt.x, wt.y, wt.z, t0[3]]
+            }
+            _ => [1.0, 0.0, 0.0, 1.0],
+        };
+        (interp_n, uv, tan)
+    }
+
+    /// Fetch per-vertex world normals, UVs, and world tangents (used by GPU upload).
+    #[inline]
+    pub fn vertex_attrs(&self, scene: &Scene) -> ([Vec3; 3], [Vec2; 3], [[f32; 4]; 3]) {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let m = obj.transform;
+        let inv_m = obj.inv_transform;
+        let n = |idx: u32| {
+            mesh.normals
+                .get(idx as usize)
+                .map(|&v| Mat4::transform_normal_with_inv(inv_m, v))
+                .unwrap_or_else(|| self.geom_normal())
+        };
+        let uv = |idx: u32| mesh.uvs.get(idx as usize).copied().unwrap_or(Vec2::ZERO);
+        let t = |idx: u32| {
+            mesh.tangents
+                .get(idx as usize)
+                .map(|&tv| {
+                    let wv = m.transform_vector(Vec3::new(tv[0], tv[1], tv[2])).normalize();
+                    [wv.x, wv.y, wv.z, tv[3]]
+                })
+                .unwrap_or([1.0, 0.0, 0.0, 1.0])
+        };
+        ([n(i0), n(i1), n(i2)], [uv(i0), uv(i1), uv(i2)], [t(i0), t(i1), t(i2)])
+    }
 }
 
 /// Cache-line aligned 128-byte `BVH4` node with 8-byte WiVe octant permutation table.
@@ -75,34 +236,72 @@ pub struct SceneBvh {
 #[derive(Clone, Copy)]
 struct PrimRef {
     bounds: Aabb,
-    centroid: Vec3,
     prim_id: u32,
 }
 
+impl PrimRef {
+    #[inline(always)]
+    fn centroid(&self) -> Vec3 {
+        self.bounds.center()
+    }
+}
+
+/// Compact 32-byte temporary BVH2 node (bit 31 of `right_or_count` marks a leaf).
 struct Bvh2Node {
     bounds: Aabb,
-    left: u32,
-    right: u32,
-    prim_offset: u32,
-    prim_count: u32,
+    left_or_offset: u32,
+    right_or_count: u32,
 }
 
 impl Bvh2Node {
     #[inline(always)]
-    fn is_leaf(&self) -> bool { self.prim_count > 0 }
+    fn new_leaf(bounds: Aabb, offset: u32, count: u32) -> Self {
+        Self { bounds, left_or_offset: offset, right_or_count: LEAF_BIT | count }
+    }
+    #[inline(always)]
+    fn new_internal(bounds: Aabb, left: u32, right: u32) -> Self {
+        Self { bounds, left_or_offset: left, right_or_count: right }
+    }
+    #[inline(always)]
+    fn is_leaf(&self) -> bool { (self.right_or_count & LEAF_BIT) != 0 }
+    #[inline(always)]
+    fn prim_offset(&self) -> u32 { self.left_or_offset }
+    #[inline(always)]
+    fn prim_count(&self) -> u32 { self.right_or_count & !LEAF_BIT }
+    #[inline(always)]
+    fn left(&self) -> u32 { self.left_or_offset }
+    #[inline(always)]
+    fn right(&self) -> u32 { self.right_or_count }
 }
 
 impl SceneBvh {
     /// Build `BVH4` + `Tri4SoA` from all visible scene objects (respecting collision-hull and LOD filters).
     pub fn build(scene: &Scene, include_hulls: bool, lod_level: u8) -> Self {
-        let mut tris = Vec::new();
+        let mut est_tris = 0usize;
+        for obj in &scene.objects {
+            if !obj.visible || (obj.is_collision_hull && !include_hulls) || obj.lod_level != lod_level {
+                continue;
+            }
+            if let Some(m) = scene.meshes.get(obj.mesh_idx) {
+                est_tris += m.indices.len();
+            }
+        }
+        let large_scene = est_tris > 500_000;
+        let mut tris = Vec::with_capacity(est_tris);
+        let mut refs: Vec<PrimRef> = if large_scene {
+            Vec::new()
+        } else {
+            Vec::with_capacity(if est_tris > 200_000 { est_tris } else { est_tris + est_tris / 8 })
+        };
+        let mut scene_bounds = Aabb::EMPTY;
+
         for (obj_idx, obj) in scene.objects.iter().enumerate() {
             if !obj.visible { continue; }
             if obj.is_collision_hull && !include_hulls { continue; }
             if obj.lod_level != lod_level { continue; }
             let Some(mesh) = scene.meshes.get(obj.mesh_idx) else { continue };
             let m = obj.transform;
-            let inv_m = obj.inv_transform;
+            let mat_cap = scene.materials.len().saturating_sub(1) as u32;
             for (ti, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
                 let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
                 if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
@@ -116,32 +315,24 @@ impl SceneBvh {
                 if area2 < 1e-12 { continue; }
                 let geom_normal = cross * (1.0 / area2);
 
-                let n0 = mesh.normals.get(i0).map(|&n| Mat4::transform_normal_with_inv(inv_m, n)).unwrap_or(geom_normal);
-                let n1 = mesh.normals.get(i1).map(|&n| Mat4::transform_normal_with_inv(inv_m, n)).unwrap_or(geom_normal);
-                let n2 = mesh.normals.get(i2).map(|&n| Mat4::transform_normal_with_inv(inv_m, n)).unwrap_or(geom_normal);
-                let uv0 = mesh.uvs.get(i0).copied().unwrap_or(Vec2::ZERO);
-                let uv1 = mesh.uvs.get(i1).copied().unwrap_or(Vec2::ZERO);
-                let uv2 = mesh.uvs.get(i2).copied().unwrap_or(Vec2::ZERO);
-                let tx = |t: [f32; 4]| {
-                    let v = m.transform_vector(Vec3::new(t[0], t[1], t[2])).normalize();
-                    [v.x, v.y, v.z, t[3]]
-                };
-                let t0 = mesh.tangents.get(i0).copied().map(tx).unwrap_or([1.0, 0.0, 0.0, 1.0]);
-                let t1 = mesh.tangents.get(i1).copied().map(tx).unwrap_or([1.0, 0.0, 0.0, 1.0]);
-                let t2 = mesh.tangents.get(i2).copied().map(tx).unwrap_or([1.0, 0.0, 0.0, 1.0]);
-
                 let mat_idx = obj.material_override
                     .or_else(|| mesh.tri_materials.get(ti).copied())
                     .unwrap_or(0)
-                    .min(scene.materials.len().saturating_sub(1) as u32);
+                    .min(mat_cap);
 
+                let prim_id = tris.len() as u32;
                 tris.push(WorldTri {
-                    p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, t0, t1, t2,
-                    geom_normal,
                     obj_idx: obj_idx as u32,
+                    local_tri_idx: ti as u32,
                     mat_idx,
-                    is_shadow_catcher: obj.is_shadow_catcher,
+                    geom_n_oct: oct_encode_normal(geom_normal),
                 });
+                let mut b = Aabb::EMPTY;
+                b.grow_point(p0); b.grow_point(p1); b.grow_point(p2);
+                scene_bounds.grow_aabb(b);
+                if !large_scene {
+                    refs.push(PrimRef { bounds: b, prim_id });
+                }
             }
         }
 
@@ -156,29 +347,39 @@ impl SceneBvh {
             };
         }
 
-        // Build initial references + Karras & Aila (2013) selective pre-splitting (cap +25% refs)
-        let mut refs: Vec<PrimRef> = Vec::with_capacity(tris.len() + tris.len() / 4);
-        let mut scene_bounds = Aabb::EMPTY;
-        for (i, t) in tris.iter().enumerate() {
-            let mut b = Aabb::EMPTY;
-            b.grow_point(t.p0); b.grow_point(t.p1); b.grow_point(t.p2);
-            scene_bounds.grow_aabb(b);
-            refs.push(PrimRef { bounds: b, centroid: b.center(), prim_id: i as u32 });
-        }
-
-        let pre_split_added = karras_aila_presplit(&tris, &mut refs, scene_bounds);
-
-        // Build 16-bin SAH BVH2
-        let mut bvh2_nodes = Vec::with_capacity(refs.len() * 2);
-        let mut leaf_prims: Vec<u32> = Vec::with_capacity(refs.len());
-        let root2 = build_bvh2(&mut refs, &mut bvh2_nodes, &mut leaf_prims);
-        // Free PrimRef scratch buffer immediately before allocating BVH4 + Tri4SoA!
-        drop(refs);
+        let (pre_split_added, root2, bvh2_nodes, leaf_prims) = if large_scene {
+            // Memory-frugal >500K-tri builder: partitions a single `Vec<u32>` (8.8 MB for 2.2M tris)
+            // in-place with ZERO 62 MB `PrimRef` array and ZERO duplicate `leaf_prims`!
+            let mut prim_ids: Vec<u32> = (0..tris.len() as u32).collect();
+            let mut bvh2_nodes = Vec::with_capacity(tris.len() / 5 + 16);
+            let r = build_bvh2_indexed(&mut prim_ids, 0, scene, &tris, &mut bvh2_nodes, 16);
+            (0usize, r, bvh2_nodes, prim_ids)
+        } else {
+            let ps = if tris.len() <= 200_000 {
+                karras_aila_presplit(scene, &tris, &mut refs, scene_bounds)
+            } else {
+                0
+            };
+            let leaf_max = if refs.len() > 200_000 { 8 } else { 4 };
+            let (r, bn, lp) = build_bvh2_par(&mut refs, 0, leaf_max);
+            drop(refs);
+            (ps, r, bn, lp)
+        };
 
         // Collapse BVH2 -> uncompressed 128 B BVH4 + WiVe octant permutations + Tri4SoA leaves
-        let mut nodes = Vec::with_capacity(bvh2_nodes.len() / 2 + 1);
-        let mut tri4s = Vec::with_capacity(leaf_prims.len() / 4 + 4);
-        let root = collapse_to_bvh4(root2, &bvh2_nodes, &leaf_prims, &tris, &mut nodes, &mut tri4s);
+        // Pre-compute exact Tri4SoA & tight BVH4 node counts so neither Vec ever doubles!
+        let mut exact_tri4_cap = 0usize;
+        let mut internal_bvh2 = 0usize;
+        for n in &bvh2_nodes {
+            if n.is_leaf() {
+                exact_tri4_cap += (n.prim_count() as usize + 3) / 4;
+            } else {
+                internal_bvh2 += 1;
+            }
+        }
+        let mut nodes = Vec::with_capacity(((internal_bvh2 * 3) / 5).max(16));
+        let mut tri4s = Vec::with_capacity(exact_tri4_cap);
+        let root = collapse_to_bvh4(root2, &bvh2_nodes, &leaf_prims, scene, &tris, &mut nodes, &mut tri4s);
         drop(bvh2_nodes);
         drop(leaf_prims);
 
@@ -348,7 +549,7 @@ impl SceneBvh {
 
 /// Karras & Aila (2013) selective triangle pre-splitting (split oversized diagonal triangles
 /// whose AABB area vastly exceeds triangle area, capped at +25% total refs).
-fn karras_aila_presplit(tris: &[WorldTri], refs: &mut Vec<PrimRef>, scene_bounds: Aabb) -> usize {
+fn karras_aila_presplit(scene: &Scene, tris: &[WorldTri], refs: &mut Vec<PrimRef>, scene_bounds: Aabb) -> usize {
     let max_extra = tris.len() / 4;
     if max_extra == 0 { return 0; }
     let scene_extent = scene_bounds.extent().max_elem().max(1e-4);
@@ -361,8 +562,8 @@ fn karras_aila_presplit(tris: &[WorldTri], refs: &mut Vec<PrimRef>, scene_bounds
         let max_axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
         let max_len = ext.axis(max_axis);
         if max_len < scene_extent * 0.12 { continue; }
-        let t = &tris[r.prim_id as usize];
-        let tri_area = 0.5 * (t.p1 - t.p0).cross(t.p2 - t.p0).len();
+        let (p0, p1, p2) = tris[r.prim_id as usize].positions(scene);
+        let tri_area = 0.5 * (p1 - p0).cross(p2 - p0).len();
         let box_area = r.bounds.surface_area();
         // Only split if triangle is a long diagonal occupying <25% of its AABB surface area
         if box_area > tri_area * 6.0 {
@@ -374,27 +575,228 @@ fn karras_aila_presplit(tris: &[WorldTri], refs: &mut Vec<PrimRef>, scene_bounds
                 1 => { left.max.y = mid; right.min.y = mid; }
                 _ => { left.max.z = mid; right.min.z = mid; }
             }
-            refs[i] = PrimRef { bounds: left, centroid: left.center(), prim_id: r.prim_id };
-            refs.push(PrimRef { bounds: right, centroid: right.center(), prim_id: r.prim_id });
+            refs[i] = PrimRef { bounds: left, prim_id: r.prim_id };
+            refs.push(PrimRef { bounds: right, prim_id: r.prim_id });
             added += 1;
         }
     }
     added
 }
 
-fn build_bvh2(refs: &mut [PrimRef], nodes: &mut Vec<Bvh2Node>, leaf_prims: &mut Vec<u32>) -> u32 {
+fn build_bvh2_par(refs: &mut [PrimRef], depth: u32, leaf_max: usize) -> (u32, Vec<Bvh2Node>, Vec<u32>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = depth;
+        let mut nodes = Vec::with_capacity(refs.len() / (leaf_max / 2).max(1) + 16);
+        let mut leaf_prims = Vec::with_capacity(refs.len());
+        let root = build_bvh2(refs, &mut nodes, &mut leaf_prims, leaf_max);
+        return (root, nodes, leaf_prims);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if depth >= 3 || refs.len() < 32_768 {
+            let mut nodes = Vec::with_capacity(refs.len() / (leaf_max / 2).max(1) + 16);
+            let mut leaf_prims = Vec::with_capacity(refs.len());
+            let root = build_bvh2(refs, &mut nodes, &mut leaf_prims, leaf_max);
+            return (root, nodes, leaf_prims);
+        }
+        let mut bounds = Aabb::EMPTY;
+        let mut cbounds = Aabb::EMPTY;
+        for r in refs.iter() {
+            bounds.grow_aabb(r.bounds);
+            cbounds.grow_point(r.centroid());
+        }
+        let parent_area = bounds.half_area().max(1e-12);
+        let mut best_cost = refs.len() as f32;
+        let mut best_axis = 0usize;
+        let mut best_split = 0usize;
+        for axis in 0..3 {
+            let cmin = cbounds.min.axis(axis);
+            let span = cbounds.max.axis(axis) - cmin;
+            if span < 1e-7 { continue; }
+            let scale = NUM_BINS as f32 / span;
+            let mut bin_bounds = [Aabb::EMPTY; NUM_BINS];
+            let mut bin_counts = [0u32; NUM_BINS];
+            for r in refs.iter() {
+                let b = (((r.centroid().axis(axis) - cmin) * scale) as usize).min(NUM_BINS - 1);
+                bin_bounds[b].grow_aabb(r.bounds);
+                bin_counts[b] += 1;
+            }
+            let mut left_area = [0.0f32; NUM_BINS - 1];
+            let mut left_count = [0u32; NUM_BINS - 1];
+            let mut acc_b = Aabb::EMPTY;
+            let mut acc_c = 0u32;
+            for i in 0..(NUM_BINS - 1) {
+                acc_b.grow_aabb(bin_bounds[i]);
+                acc_c += bin_counts[i];
+                left_area[i] = acc_b.half_area();
+                left_count[i] = acc_c;
+            }
+            let mut acc_rb = Aabb::EMPTY;
+            let mut acc_rc = 0u32;
+            for i in (1..NUM_BINS).rev() {
+                acc_rb.grow_aabb(bin_bounds[i]);
+                acc_rc += bin_counts[i];
+                let lc = left_count[i - 1];
+                if lc == 0 || acc_rc == 0 { continue; }
+                let cost = 0.5 + (lc as f32 * left_area[i - 1] + acc_rc as f32 * acc_rb.half_area()) / parent_area;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split = i;
+                }
+            }
+        }
+        let mut mid = if best_split > 0 {
+            let cmin = cbounds.min.axis(best_axis);
+            let span = (cbounds.max.axis(best_axis) - cmin).max(1e-7);
+            let scale = NUM_BINS as f32 / span;
+            let mut i = 0usize;
+            let mut j = refs.len();
+            while i < j {
+                let b = (((refs[i].centroid().axis(best_axis) - cmin) * scale) as usize).min(NUM_BINS - 1);
+                if b < best_split { i += 1; } else { j -= 1; refs.swap(i, j); }
+            }
+            i
+        } else { 0 };
+        if mid == 0 || mid == refs.len() { mid = refs.len() / 2; }
+
+        let (left_slice, right_slice) = refs.split_at_mut(mid);
+        let ((l_root, mut l_nodes, mut l_prims), (r_root, r_nodes, r_prims)) = std::thread::scope(|s| {
+            let h_r = s.spawn(|| build_bvh2_par(right_slice, depth + 1, leaf_max));
+            let l_res = build_bvh2_par(left_slice, depth + 1, leaf_max);
+            (l_res, h_r.join().unwrap())
+        });
+
+        // Merge right subtree directly into left buffers (no extra full-size allocation!)
+        let r_node_off = l_nodes.len() as u32;
+        let r_prim_off = l_prims.len() as u32;
+        l_nodes.reserve(r_nodes.len() + 1);
+        for mut n in r_nodes {
+            if n.is_leaf() {
+                n.left_or_offset += r_prim_off;
+            } else {
+                n.left_or_offset += r_node_off;
+                n.right_or_count += r_node_off;
+            }
+            l_nodes.push(n);
+        }
+        l_prims.extend_from_slice(&r_prims);
+        drop(r_prims);
+
+        let root_idx = l_nodes.len() as u32;
+        l_nodes.push(Bvh2Node::new_internal(bounds, l_root, r_root + r_node_off));
+        (root_idx, l_nodes, l_prims)
+    }
+}
+
+/// Zero-`PrimRef` in-place BVH2 builder for >500K-tri scenes: partitions `prim_ids` directly
+/// (8.8 MB for 2.2M tris vs 62 MB `PrimRef` + 8.8 MB `leaf_prims`) using 16-bin SAH on the longest centroid axis.
+fn build_bvh2_indexed(
+    prim_ids: &mut [u32],
+    base_off: u32,
+    scene: &Scene,
+    tris: &[WorldTri],
+    nodes: &mut Vec<Bvh2Node>,
+    leaf_max: usize,
+) -> u32 {
+    let mut bounds = Aabb::EMPTY;
+    let mut cbounds = Aabb::EMPTY;
+    for &pid in prim_ids.iter() {
+        let (p0, p1, p2) = tris[pid as usize].positions(scene);
+        let b = Aabb {
+            min: p0.min(p1).min(p2),
+            max: p0.max(p1).max(p2),
+        };
+        bounds.grow_aabb(b);
+        cbounds.grow_point(b.center());
+    }
+
+    let node_idx = nodes.len() as u32;
+    if prim_ids.len() <= leaf_max {
+        nodes.push(Bvh2Node::new_leaf(bounds, base_off, prim_ids.len() as u32));
+        return node_idx;
+    }
+
+    let ext = cbounds.extent();
+    let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+    let cmin = cbounds.min.axis(axis);
+    let span = ext.axis(axis);
+    let mut mid = if span > 1e-7 {
+        let scale = NUM_BINS as f32 / span;
+        let mut bin_bounds = [Aabb::EMPTY; NUM_BINS];
+        let mut bin_counts = [0u32; NUM_BINS];
+        for &pid in prim_ids.iter() {
+            let (p0, p1, p2) = tris[pid as usize].positions(scene);
+            let b = Aabb { min: p0.min(p1).min(p2), max: p0.max(p1).max(p2) };
+            let c = 0.5 * (b.min.axis(axis) + b.max.axis(axis));
+            let bi = (((c - cmin) * scale) as usize).min(NUM_BINS - 1);
+            bin_bounds[bi].grow_aabb(b);
+            bin_counts[bi] += 1;
+        }
+        let parent_area = bounds.half_area().max(1e-12);
+        let mut left_area = [0.0f32; NUM_BINS - 1];
+        let mut left_count = [0u32; NUM_BINS - 1];
+        let mut acc_b = Aabb::EMPTY;
+        let mut acc_c = 0u32;
+        for i in 0..(NUM_BINS - 1) {
+            acc_b.grow_aabb(bin_bounds[i]);
+            acc_c += bin_counts[i];
+            left_area[i] = acc_b.half_area();
+            left_count[i] = acc_c;
+        }
+        let mut best_cost = prim_ids.len() as f32;
+        let mut best_split = 0usize;
+        let mut acc_rb = Aabb::EMPTY;
+        let mut acc_rc = 0u32;
+        for i in (1..NUM_BINS).rev() {
+            acc_rb.grow_aabb(bin_bounds[i]);
+            acc_rc += bin_counts[i];
+            let lc = left_count[i - 1];
+            if lc == 0 || acc_rc == 0 { continue; }
+            let cost = 0.5 + (lc as f32 * left_area[i - 1] + acc_rc as f32 * acc_rb.half_area()) / parent_area;
+            if cost < best_cost {
+                best_cost = cost;
+                best_split = i;
+            }
+        }
+        if best_split > 0 {
+            let mut i = 0usize;
+            let mut j = prim_ids.len();
+            while i < j {
+                let (p0, p1, p2) = tris[prim_ids[i] as usize].positions(scene);
+                let mn = p0.axis(axis).min(p1.axis(axis)).min(p2.axis(axis));
+                let mx = p0.axis(axis).max(p1.axis(axis)).max(p2.axis(axis));
+                let bi = (((0.5 * (mn + mx) - cmin) * scale) as usize).min(NUM_BINS - 1);
+                if bi < best_split { i += 1; } else { j -= 1; prim_ids.swap(i, j); }
+            }
+            i
+        } else { 0 }
+    } else { 0 };
+    if mid == 0 || mid == prim_ids.len() { mid = prim_ids.len() / 2; }
+
+    nodes.push(Bvh2Node::new_internal(bounds, 0, 0));
+    let (left_slice, right_slice) = prim_ids.split_at_mut(mid);
+    let l = build_bvh2_indexed(left_slice, base_off, scene, tris, nodes, leaf_max);
+    let r = build_bvh2_indexed(right_slice, base_off + mid as u32, scene, tris, nodes, leaf_max);
+    nodes[node_idx as usize].left_or_offset = l;
+    nodes[node_idx as usize].right_or_count = r;
+    node_idx
+}
+
+fn build_bvh2(refs: &mut [PrimRef], nodes: &mut Vec<Bvh2Node>, leaf_prims: &mut Vec<u32>, leaf_max: usize) -> u32 {
     let mut bounds = Aabb::EMPTY;
     let mut cbounds = Aabb::EMPTY;
     for r in refs.iter() {
         bounds.grow_aabb(r.bounds);
-        cbounds.grow_point(r.centroid);
+        cbounds.grow_point(r.centroid());
     }
 
     let node_idx = nodes.len() as u32;
-    if refs.len() <= 4 {
+    if refs.len() <= leaf_max {
         let offset = leaf_prims.len() as u32;
         for r in refs.iter() { leaf_prims.push(r.prim_id); }
-        nodes.push(Bvh2Node { bounds, left: 0, right: 0, prim_offset: offset, prim_count: refs.len() as u32 });
+        nodes.push(Bvh2Node::new_leaf(bounds, offset, refs.len() as u32));
         return node_idx;
     }
 
@@ -414,7 +816,7 @@ fn build_bvh2(refs: &mut [PrimRef], nodes: &mut Vec<Bvh2Node>, leaf_prims: &mut 
         let mut bin_bounds = [Aabb::EMPTY; NUM_BINS];
         let mut bin_counts = [0u32; NUM_BINS];
         for r in refs.iter() {
-            let b = (((r.centroid.axis(axis) - cmin) * scale) as usize).min(NUM_BINS - 1);
+            let b = (((r.centroid().axis(axis) - cmin) * scale) as usize).min(NUM_BINS - 1);
             bin_bounds[b].grow_aabb(r.bounds);
             bin_counts[b] += 1;
         }
@@ -453,7 +855,7 @@ fn build_bvh2(refs: &mut [PrimRef], nodes: &mut Vec<Bvh2Node>, leaf_prims: &mut 
         let mut i = 0usize;
         let mut j = refs.len();
         while i < j {
-            let b = (((refs[i].centroid.axis(best_axis) - cmin) * scale) as usize).min(NUM_BINS - 1);
+            let b = (((refs[i].centroid().axis(best_axis) - cmin) * scale) as usize).min(NUM_BINS - 1);
             if b < best_split {
                 i += 1;
             } else {
@@ -470,7 +872,7 @@ fn build_bvh2(refs: &mut [PrimRef], nodes: &mut Vec<Bvh2Node>, leaf_prims: &mut 
         if refs.len() <= 8 {
             let offset = leaf_prims.len() as u32;
             for r in refs.iter() { leaf_prims.push(r.prim_id); }
-            nodes.push(Bvh2Node { bounds, left: 0, right: 0, prim_offset: offset, prim_count: refs.len() as u32 });
+            nodes.push(Bvh2Node::new_leaf(bounds, offset, refs.len() as u32));
             return node_idx;
         }
         refs.len() / 2
@@ -478,27 +880,45 @@ fn build_bvh2(refs: &mut [PrimRef], nodes: &mut Vec<Bvh2Node>, leaf_prims: &mut 
         mid
     };
 
-    nodes.push(Bvh2Node { bounds, left: 0, right: 0, prim_offset: 0, prim_count: 0 });
+    nodes.push(Bvh2Node::new_internal(bounds, 0, 0));
     let (left_slice, right_slice) = refs.split_at_mut(mid);
-    let l = build_bvh2(left_slice, nodes, leaf_prims);
-    let r = build_bvh2(right_slice, nodes, leaf_prims);
-    nodes[node_idx as usize].left = l;
-    nodes[node_idx as usize].right = r;
+    let l = build_bvh2(left_slice, nodes, leaf_prims, leaf_max);
+    let r = build_bvh2(right_slice, nodes, leaf_prims, leaf_max);
+    nodes[node_idx as usize].left_or_offset = l;
+    nodes[node_idx as usize].right_or_count = r;
     node_idx
 }
 
-fn pack_leaf(prims: &[u32], tris: &[WorldTri], tri4s: &mut Vec<Tri4SoA>) -> u32 {
-    // Deduplicate prim IDs within a single leaf (can happen from pre-splitting)
-    let mut unique: Vec<u32> = prims.to_vec();
-    unique.sort_unstable();
-    unique.dedup();
+fn pack_leaf(prims: &[u32], scene: &Scene, tris: &[WorldTri], tri4s: &mut Vec<Tri4SoA>) -> u32 {
+    // Zero-allocation stack dedup for common leaves (<=16 prims); fallback to Vec for huge degenerate leaves
+    let mut stack_buf = [0u32; 16];
+    let mut heap_buf = Vec::new();
+    let unique: &[u32] = if prims.len() <= 16 {
+        let n = prims.len();
+        stack_buf[..n].copy_from_slice(prims);
+        let slice = &mut stack_buf[..n];
+        slice.sort_unstable();
+        let mut w = 0usize;
+        for r in 0..n {
+            if w == 0 || slice[r] != slice[w - 1] {
+                slice[w] = slice[r];
+                w += 1;
+            }
+        }
+        &stack_buf[..w]
+    } else {
+        heap_buf.extend_from_slice(prims);
+        heap_buf.sort_unstable();
+        heap_buf.dedup();
+        &heap_buf
+    };
     let offset = tri4s.len() as u32;
     let mut count = 0u32;
     for chunk in unique.chunks(4) {
         let mut t4 = Tri4SoA::empty();
         for (lane, &pid) in chunk.iter().enumerate() {
-            let t = &tris[pid as usize];
-            t4.set_lane(lane, t.p0, t.p1, t.p2, pid);
+            let (p0, p1, p2) = tris[pid as usize].positions(scene);
+            t4.set_lane(lane, p0, p1, p2, pid);
         }
         tri4s.push(t4);
         count += 1;
@@ -511,23 +931,25 @@ fn collapse_to_bvh4(
     idx2: u32,
     bvh2: &[Bvh2Node],
     leaf_prims: &[u32],
+    scene: &Scene,
     tris: &[WorldTri],
     nodes: &mut Vec<Bvh4Node>,
     tri4s: &mut Vec<Tri4SoA>,
 ) -> u32 {
     let n = &bvh2[idx2 as usize];
     if n.is_leaf() {
-        let off = n.prim_offset as usize;
-        return pack_leaf(&leaf_prims[off..off + n.prim_count as usize], tris, tri4s);
+        let off = n.prim_offset() as usize;
+        return pack_leaf(&leaf_prims[off..off + n.prim_count() as usize], scene, tris, tri4s);
     }
 
-    // Greedily expand largest-area internal child up to 4 children
-    let mut children = vec![n.left, n.right];
-    while children.len() < 4 {
+    // Greedily expand largest-area internal child up to 4 children (zero heap allocation!)
+    let mut children = [n.left(), n.right(), 0, 0];
+    let mut n_ch = 2usize;
+    while n_ch < 4 {
         let mut expand_pos = None;
         let mut best_area = -1.0f32;
-        for (pos, &ci) in children.iter().enumerate() {
-            let cn = &bvh2[ci as usize];
+        for pos in 0..n_ch {
+            let cn = &bvh2[children[pos] as usize];
             if !cn.is_leaf() {
                 let a = cn.bounds.half_area();
                 if a > best_area {
@@ -537,21 +959,22 @@ fn collapse_to_bvh4(
             }
         }
         let Some(pos) = expand_pos else { break };
-        let ci = children.remove(pos);
+        let ci = children[pos];
         let cn = &bvh2[ci as usize];
-        children.push(cn.left);
-        children.push(cn.right);
+        children[pos] = cn.left();
+        children[n_ch] = cn.right();
+        n_ch += 1;
     }
 
     let out_idx = nodes.len() as u32;
     nodes.push(Bvh4Node::default());
 
     let mut centers = [Vec3::ZERO; 4];
-    let n_ch = children.len();
-    for (slot, &ci) in children.iter().enumerate() {
+    for slot in 0..n_ch {
+        let ci = children[slot];
         let cb = bvh2[ci as usize].bounds;
         centers[slot] = cb.center();
-        let child_ref = collapse_to_bvh4(ci, bvh2, leaf_prims, tris, nodes, tri4s);
+        let child_ref = collapse_to_bvh4(ci, bvh2, leaf_prims, scene, tris, nodes, tri4s);
         let out = &mut nodes[out_idx as usize];
         out.min_x[slot] = cb.min.x; out.max_x[slot] = cb.max.x;
         out.min_y[slot] = cb.min.y; out.max_y[slot] = cb.max.y;

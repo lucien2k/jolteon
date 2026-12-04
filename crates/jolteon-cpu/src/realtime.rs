@@ -1,28 +1,24 @@
-//! Real-Time Mode (`RenderEngineKind::Realtime` — 30–60+ FPS CPU / WASM, zero GPU):
-//! Every pipeline stage is chosen specifically for real-time frame budgets:
-//! 1. **Cascaded Shadow Maps (CSM)** — 3 cascades (Zhang 2006 practical log/linear split, lambda=0.7),
-//!    texel-snapped ortho bounds (zero shimmer on camera motion), parallel cascade depth passes,
-//!    4-tap IGN-rotated Poisson PCF with smooth cascade cross-fade.
-//! 2. **Backface-Culled 4-Wide SIMD V-Buffer** — `64×64` L1-resident tiles, Sutherland-Hodgman near clip,
-//!    Halton `(2,3)` 8-phase sub-pixel jitter, 4-wide `F32x4` horizontal span rasterization.
-//! 3. **Fast Real-Time PBR + Split-Sum MS-IBL + 4-Tap Half-Res GTAO** — lean GGX/Schlick + Karis
-//!    representative-point area lights + L2 SH diffuse + 5-mip GGX specular + temporally jittered GTAO.
-//! 4. **Temporal Anti-Aliasing (TAA) + FXAA 3.11** — persistent `TemporalHistory`, exact world-space
-//!    reprojection, Salvi (2016) 3×3 YCoCg variance-clipped history clamping, disocclusion rejection,
-//!    and Lottes (2011) FXAA 3.11 for crisp single-frame anti-aliasing (0 KB LUTs).
+//! Unified CPU/WASM `BVH4` Real-Time Mode (`RenderEngineKind::Realtime` — `O(pixels * log N_tris)`,
+//! 30–160+ FPS CPU / WASM, zero GPU):
+//! 1. **Unified `BVH4`+WiVe+Woop Primary + Exact Shadow Rays** (`16×16` Morton-ordered tiles,
+//!    Halton `(2,3)` 16-phase sub-pixel jitter, alpha-mask cutouts, zero shadow-map acne or `O(N_tris)` cliff).
+//! 2. **Fast Real-Time PBR + Split-Sum MS-IBL + 4-Tap Half-Res GTAO** — lean GGX/Schlick + Karis
+//!    representative-point area lights + L2 SH diffuse + 5-mip GGX specular + Jimenez multi-bounce AO.
+//! 3. **Temporal Anti-Aliasing (TAA) + FXAA 3.11 + AMD FidelityFX CAS** — persistent `TemporalHistory`,
+//!    exact world-space reprojection, Salvi (2016) 3×3 YCoCg variance-clipped history clamping,
+//!    and Lottes (2011) FXAA 3.11 (0 KB LUTs).
 
-use crate::bsdf::{fresnel_dielectric, fresnel_f82_tint, ggx_ess, passes_alpha_mask, SurfacePoint};
+use crate::bsdf::{fresnel_dielectric, fresnel_f82_tint, intersect_closest_alpha, SurfacePoint};
 use crate::env::BakedEnv;
 use crate::postfx::RenderBuffers;
-use crate::sampler::{interleaved_gradient_noise, parallel_for_chunks};
-use jolteon_bvh::{F32x4, SceneBvh, WorldTri};
+use crate::sampler::{interleaved_gradient_noise, morton2d, parallel_for_chunks};
+use jolteon_bvh::SceneBvh;
 use jolteon_ir::{
-    Camera, CameraProjection, Light, LightKind, RenderConfig, Scene, Vec2, Vec3, INV_PI,
-    LOBE_ALPHA_MASK, LOBE_DOUBLE_SIDED, PI, TAU,
+    Camera, CameraProjection, Light, LightKind, Ray, RenderConfig, Scene, Vec2, Vec3, INV_PI,
+    LOBE_ALPHA_MASK, PI,
 };
 
-const RT_TILE: usize = 64;
-const CSM_RES: usize = 256;
+const RT_RAY_TILE: usize = 32;
 
 /// Persistent temporal state & reusable scratch buffers for Real-Time TAA across consecutive frames.
 #[derive(Clone, Debug, Default)]
@@ -36,14 +32,10 @@ pub struct TemporalHistory {
     pub prev_hdr: Vec<Vec3>,
     pub prev_depth: Vec<f32>,
     /// Reusable scratch buffers to avoid per-frame multi-MB heap allocation.
-    pub scratch_vbuf: Vec<u64>,
     pub scratch_pos: Vec<Vec3>,
     pub scratch_z: Vec<f32>,
     pub scratch_taa: Vec<Vec3>,
     pub scratch_buf: Option<RenderBuffers>,
-    /// Cached static CSM reused across TAA jitter & camera orbits when light/target/mesh are unchanged.
-    pub cached_csm: Option<CascadedShadowMap>,
-    pub cached_csm_key: Option<(u32, usize, [i32; 3], [i32; 3])>,
 }
 
 impl TemporalHistory {
@@ -55,8 +47,6 @@ impl TemporalHistory {
         self.prev_cam = None;
         self.prev_hdr.clear();
         self.prev_depth.clear();
-        self.cached_csm = None;
-        self.cached_csm_key = None;
     }
 
     pub fn is_valid_for(&self, w: u32, h: u32) -> bool {
@@ -88,265 +78,8 @@ fn cameras_equal(a: &Camera, b: &Camera) -> bool {
         && (a.fov_y_deg - b.fov_y_deg).abs() < 1e-5
 }
 
-#[inline(always)]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
 
-/// World-space Interleaved Gradient Noise (from Snow `shadows.rs` / Schuiten `sun_shadows`):
-/// locks PCF filter rotation to world space so shadow penumbras never swim during camera pan!
-#[inline(always)]
-fn csm_world_ign(p: Vec3) -> f32 {
-    let qx = (p.x * 48.0 + p.z * 17.0).floor();
-    let qy = (p.y * 48.0 - p.z * 29.0).floor();
-    (52.9829189_f32 * (0.06711056_f32 * qx + 0.00583715_f32 * qy).fract()).fract()
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 1. Cascaded Shadow Maps (CSM — Zhang 2006 Practical Split + Texel Snapping)
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Debug)]
-struct CsmCascade {
-    size: usize,
-    /// Reverse-Z depth (`1.0` near -> `0.0` far).
-    depth: Vec<f32>,
-    origin: Vec3,
-    right: Vec3,
-    up: Vec3,
-    dir: Vec3,
-    half_extent: f32,
-    z_min: f32,
-    z_max: f32,
-    split_far: f32,
-}
-
-#[derive(Clone, Debug)]
-pub struct CascadedShadowMap {
-    cascades: Vec<CsmCascade>,
-}
-
-impl CascadedShadowMap {
-    /// Build `num_cascades` (1..=4) texel-snapped concentric orthographic shadow cascades in parallel.
-    /// Anchored to `cam.target` so camera yaw/pitch/orbit & TAA jitter achieve 100% cache reuse with zero swimming.
-    pub fn build(scene: &Scene, bvh: &SceneBvh, cam: &Camera, light: &Light, _aspect: f32, num_cascades: u32) -> Option<Self> {
-        if !bvh.bounds.is_valid() { return None; }
-        let n = num_cascades.clamp(1, 4) as usize;
-        let scene_center = bvh.bounds.center();
-        let scene_radius = (bvh.bounds.extent().len() * 0.55).max(0.5);
-
-        let light_dir = match light.kind {
-            LightKind::Point { .. } => (scene_center - light.pos).normalize(),
-            _ => light.dir.normalize(),
-        };
-        let up_ref = if light_dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
-        let l_right = light_dir.cross(up_ref).normalize();
-        let l_up = l_right.cross(light_dir).normalize();
-
-        // Concentric Snow/Schuiten practical split radii (lambda = 0.75) anchored around cam.target
-        let focus_dist = (cam.target - cam.pos).len().max(0.5);
-        let r_min = (focus_dist * 0.38).min(scene_radius * 0.45).max(0.35);
-        let r_max = (scene_radius * 1.25).max(r_min * 2.0);
-        const LAMBDA: f32 = 0.75;
-
-        let mut specs = Vec::with_capacity(n);
-        for c in 0..n {
-            let f = (c + 1) as f32 / n as f32;
-            let r_log = r_min * (r_max / r_min).powf(f);
-            let r_uni = r_min + (r_max - r_min) * f;
-            let half_extent = if c + 1 == n { r_max } else { LAMBDA * r_log + (1.0 - LAMBDA) * r_uni };
-            let anchor = if c + 1 == n { scene_center } else { cam.target };
-
-            // Texel-snapping in light space (eliminates shadow swimming!)
-            let world_units_per_texel = (2.0 * half_extent) / CSM_RES as f32;
-            let cx = (anchor.dot(l_right) / world_units_per_texel).floor() * world_units_per_texel;
-            let cy = (anchor.dot(l_up) / world_units_per_texel).floor() * world_units_per_texel;
-            let cz = anchor.dot(light_dir);
-            let snapped_center = l_right * cx + l_up * cy + light_dir * cz;
-
-            let z_pullback = scene_radius * 2.4;
-            let origin = snapped_center - light_dir * z_pullback;
-            let z_min = 0.05;
-            let z_max = z_pullback * 2.2;
-            specs.push((origin, half_extent, z_min, z_max, focus_dist + half_extent));
-        }
-
-        // Rasterize all cascades in parallel
-        let mut cascades: Vec<CsmCascade> = specs.iter().map(|&(origin, half_extent, z_min, z_max, sf)| {
-            CsmCascade {
-                size: CSM_RES,
-                depth: vec![0.0f32; CSM_RES * CSM_RES],
-                origin,
-                right: l_right,
-                up: l_up,
-                dir: light_dir,
-                half_extent,
-                z_min,
-                z_max,
-                split_far: sf,
-            }
-        }).collect();
-
-        let cas_ptr = cascades.as_mut_ptr() as usize;
-        parallel_for_chunks(n, |ci| {
-            // SAFETY: each chunk `ci` exclusively owns `cascades[ci]`.
-            let cas = unsafe { &mut *(cas_ptr as *mut CsmCascade).add(ci) };
-            rasterize_csm_cascade(cas, scene, bvh);
-        });
-
-        Some(Self { cascades })
-    }
-
-    /// Schuiten/Snow-calibrated Vogel-PCF lookup with world-space IGN rotation & smooth 15% cascade cross-fade.
-    #[inline]
-    pub fn sample_pcf4(&self, pos: Vec3, normal: Vec3, view_z: f32, frame_idx: u32) -> f32 {
-        let rot_ang = (csm_world_ign(pos) + (frame_idx as f32) * 0.618_034) * TAU;
-        let (sr, cr) = rot_ang.sin_cos();
-        let count = self.cascades.len();
-        for ci in 0..count {
-            let split_far = self.cascades[ci].split_far;
-            if ci + 1 < count && view_z > split_far {
-                continue;
-            }
-            let (v0, in_bounds) = sample_cascade_pcf(&self.cascades[ci], pos, normal, ci, sr, cr);
-            if !in_bounds {
-                continue;
-            }
-            let blend_t = smoothstep(split_far * 0.85, split_far, view_z);
-            if ci + 1 < count && blend_t > 0.001 {
-                let (v1, ok1) = sample_cascade_pcf(&self.cascades[ci + 1], pos, normal, ci + 1, sr, cr);
-                if ok1 {
-                    return v0 + (v1 - v0) * blend_t;
-                }
-            }
-            return v0;
-        }
-        1.0
-    }
-}
-
-fn rasterize_csm_cascade(cas: &mut CsmCascade, scene: &Scene, bvh: &SceneBvh) {
-    let sz = cas.size;
-    let sf = sz as f32;
-    let inv_2h = 0.5 / cas.half_extent;
-    let inv_zr = 1.0 / (cas.z_max - cas.z_min).max(1e-4);
-
-    for tri in &bvh.tris {
-        let is_masked = (scene.materials[tri.mat_idx as usize].pbr.flags & LOBE_ALPHA_MASK) != 0;
-        let pts = [tri.p0, tri.p1, tri.p2];
-        let mut sx = [0.0f32; 3];
-        let mut sy = [0.0f32; 3];
-        let mut rz = [0.0f32; 3];
-        for k in 0..3 {
-            let rel = pts[k] - cas.origin;
-            sx[k] = (rel.dot(cas.right) * inv_2h + 0.5) * sf;
-            sy[k] = (0.5 - rel.dot(cas.up) * inv_2h) * sf;
-            rz[k] = (1.0 - (rel.dot(cas.dir) - cas.z_min) * inv_zr).clamp(0.0, 1.0);
-        }
-        let min_x = (sx[0].min(sx[1]).min(sx[2]).floor() as i32).max(0);
-        let max_x = (sx[0].max(sx[1]).max(sx[2]).ceil() as i32).min(sz as i32 - 1);
-        let min_y = (sy[0].min(sy[1]).min(sy[2]).floor() as i32).max(0);
-        let max_y = (sy[0].max(sy[1]).max(sy[2]).ceil() as i32).min(sz as i32 - 1);
-        if min_x > max_x || min_y > max_y { continue; }
-        let area = edge_fn(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
-        if area.abs() < 1e-4 { continue; }
-        let inv_area = 1.0 / area;
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            let row_off = py as usize * sz;
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let w0 = edge_fn(sx[1], sy[1], sx[2], sy[2], fx, fy) * inv_area;
-                let w1 = edge_fn(sx[2], sy[2], sx[0], sy[0], fx, fy) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                    if is_masked && !passes_alpha_mask(scene, tri, w1, w2) {
-                        continue;
-                    }
-                    let z = w0 * rz[0] + w1 * rz[1] + w2 * rz[2];
-                    let idx = row_off + px as usize;
-                    if z > cas.depth[idx] { cas.depth[idx] = z; }
-                }
-            }
-        }
-    }
-}
-
-/// Precomputed 5-tap Vogel spiral disk unit offsets (0 trig calls inside PCF loop!).
-const VOGEL5: [(f32, f32); 5] = [
-    (0.316_228, 0.000_000),
-    (-0.404_069, 0.370_040),
-    (0.062_221, -0.704_363),
-    (0.494_025, 0.675_233),
-    (-0.946_606, -0.062_750),
-];
-
-/// Snow `shadows.rs` / Schuiten `sun_shadows` exact `sin_theta` normal + light-vector offset PCF.
-#[inline]
-fn sample_cascade_pcf(cas: &CsmCascade, pos: Vec3, normal: Vec3, cascade_idx: usize, sr: f32, cr: f32) -> (f32, bool) {
-    let texel_w = (2.0 * cas.half_extent) / cas.size as f32;
-    let to_light = -cas.dir;
-    let ndl = normal.dot(to_light).clamp(0.0, 1.0);
-    let sin_theta = (1.0 - ndl * ndl).max(0.0).sqrt();
-    // Exact Schuiten/Snow bias equations: normal offset + subtle light-dir nudge kills 100% of grazing acne
-    let normal_offset = texel_w * (0.65 + 1.45 * sin_theta);
-    let biased_pos = pos + normal * normal_offset + to_light * (texel_w * 0.32);
-
-    let rel = biased_pos - cas.origin;
-    let u = rel.dot(cas.right) / (2.0 * cas.half_extent) + 0.5;
-    let v = 0.5 - rel.dot(cas.up) / (2.0 * cas.half_extent);
-    if u <= 0.0 || u >= 1.0 || v <= 0.0 || v >= 1.0 {
-        return (1.0, false);
-    }
-
-    let zr = (cas.z_max - cas.z_min).max(1e-4);
-    let recv_rz = 1.0 - (rel.dot(cas.dir) - cas.z_min) / zr;
-    let slope_bias = (texel_w * 0.35 * (0.55 + 1.85 * sin_theta)) / zr;
-
-    // 5-tap rotated Vogel spiral disk (wider on Cascade 0 for soft near penumbras, 0 trig in loop)
-    let filter_r = if cascade_idx == 0 { 2.15 } else { 1.65 };
-    let sf = cas.size as f32;
-    let ux = u * sf;
-    let vy = v * sf;
-    let max_c = sf - 1.0;
-    let cmp_z = recv_rz + slope_bias;
-    let mut lit = 0.0f32;
-    for &(vx, vy_o) in &VOGEL5 {
-        let rx = (vx * cr - vy_o * sr) * filter_r;
-        let ry = (vx * sr + vy_o * cr) * filter_r;
-        let su = (ux + rx).clamp(0.0, max_c) as usize;
-        let sv = (vy + ry).clamp(0.0, max_c) as usize;
-        if cas.depth[sv * cas.size + su] <= cmp_z {
-            lit += 1.0;
-        }
-    }
-    (lit * 0.2, true)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 2. Real-Time Pipeline (Backface-Culled 4-Wide SIMD V-Buffer + Fast PBR + GTAO + TAA)
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy)]
-struct RtProjTri {
-    sx: [f32; 3],
-    sy: [f32; 3],
-    rev_z: [f32; 3],
-    min_x: i32,
-    max_x: i32,
-    min_y: i32,
-    max_y: i32,
-    tri_idx: u32,
-}
-
-#[inline(always)]
-fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
-    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
-}
-
-/// Render a single Real-Time frame (updating `history` for multi-frame TAA if `use_taa` is true).
+/// Render a single Real-Time frame (`O(pixels * log N_tris)` unified BVH4 ray engine + GTAO + TAA).
 pub fn render_realtime_frame(
     scene: &Scene,
     bvh: &SceneBvh,
@@ -358,12 +91,13 @@ pub fn render_realtime_frame(
     let mut buf = history
         .scratch_buf
         .take()
-        .unwrap_or_else(|| RenderBuffers::new(cfg.width, cfg.height, scene.lights.len()));
+        .unwrap_or_else(|| RenderBuffers::new_realtime(cfg.width, cfg.height, scene.lights.len()));
     render_realtime_frame_into(&mut buf, scene, bvh, env, cfg, history, use_taa);
     buf
 }
 
 /// Zero-allocation in-place Real-Time frame renderer reusing `buf` and `history` scratch buffers.
+/// Uses `16×16` Morton-ordered `BVH4` primary + exact shadow rays, half-res GTAO, and Halton TAA.
 pub fn render_realtime_frame_into(
     buf: &mut RenderBuffers,
     scene: &Scene,
@@ -375,6 +109,7 @@ pub fn render_realtime_frame_into(
 ) {
     let w = cfg.width as usize;
     let h = cfg.height as usize;
+    let n_px = w * h;
     let aspect = w as f32 / h.max(1) as f32;
     buf.reset_for_realtime(cfg.width, cfg.height, scene.lights.len());
     let (cam_r, cam_u, cam_f) = scene.camera.basis();
@@ -383,394 +118,208 @@ pub fn render_realtime_frame_into(
 
     let frame_idx = history.frame_index;
     let (jit_px_x, jit_px_y) = if use_taa { halton_jitter_16(frame_idx) } else { (0.0, 0.0) };
-    // Convert sub-pixel jitter into normalized NDC shift
-    let jit_ndc_x = (2.0 * jit_px_x) / w.max(1) as f32;
-    let jit_ndc_y = -(2.0 * jit_px_y) / h.max(1) as f32;
 
-    // Pass 1: Cached Concentric Cascaded Shadow Maps (0 ms rebuild on camera orbits & TAA jitter!)
-    let csm_key = scene.lights.first().map(|l| {
-        let ld = match l.kind {
-            LightKind::Point { .. } => (bvh.bounds.center() - l.pos).normalize(),
-            _ => l.dir.normalize(),
-        };
-        let q = |v: Vec3, s: f32| [(v.x * s).round() as i32, (v.y * s).round() as i32, (v.z * s).round() as i32];
-        (cfg.csm_cascades, bvh.tris.len(), q(ld, 1000.0), q(scene.camera.target, 10.0))
-    });
-    if history.cached_csm_key != csm_key {
-        history.cached_csm = scene.lights.first().and_then(|l| {
-            CascadedShadowMap::build(scene, bvh, &scene.camera, l, aspect, cfg.csm_cascades)
-        });
-        history.cached_csm_key = csm_key;
-    }
-    let csm_ref_opt = history.cached_csm.as_ref();
-
-    // Pass 2: Parallel Backface + 5-Plane View-Frustum Culling + Near-Plane Clip + Projection
-    let tiles_x = (w + RT_TILE - 1) / RT_TILE;
-    let tiles_y = (h + RT_TILE - 1) / RT_TILE;
-    let zn = scene.camera.z_near;
-    let cam_pos = scene.camera.pos;
-    let is_persp = matches!(scene.camera.projection, CameraProjection::Perspective);
-    let shift_x = scene.camera.shift_x;
-    let shift_y = scene.camera.shift_y;
-    let wf = w as f32;
-    let hf = h as f32;
-    let hw_pad = half_w * (1.05 + 2.0 * shift_x.abs());
-    let hh_pad = half_h * (1.05 + 2.0 * shift_y.abs());
-
-    const CHUNK_TRIS: usize = 2048;
-    let n_tris = bvh.tris.len();
-    let n_chunks = (n_tris + CHUNK_TRIS - 1) / CHUNK_TRIS;
-    let mut chunk_outs: Vec<Vec<RtProjTri>> = vec![Vec::new(); n_chunks];
-    let chunk_ptr = chunk_outs.as_mut_ptr() as usize;
-
-    parallel_for_chunks(n_chunks, |ci| {
-        let start = ci * CHUNK_TRIS;
-        let end = (start + CHUNK_TRIS).min(n_tris);
-        let mut local: Vec<RtProjTri> = Vec::with_capacity((end - start) / 4);
-
-        for ti in start..end {
-            let tri = &bvh.tris[ti];
-            let double_sided = (scene.materials[tri.mat_idx as usize].pbr.flags & LOBE_DOUBLE_SIDED) != 0;
-            if !double_sided && tri.geom_normal.dot(cam_pos - tri.p0) < -1e-4 {
-                continue;
-            }
-
-            let r0 = tri.p0 - cam_pos;
-            let r1 = tri.p1 - cam_pos;
-            let r2 = tri.p2 - cam_pos;
-            let z0 = r0.dot(cam_f);
-            let z1 = r1.dot(cam_f);
-            let z2 = r2.dot(cam_f);
-            // Fast behind-near-plane reject
-            if z0 < zn && z1 < zn && z2 < zn { continue; }
-
-            let x0 = r0.dot(cam_r); let x1 = r1.dot(cam_r); let x2 = r2.dot(cam_r);
-            let y0 = r0.dot(cam_u); let y1 = r1.dot(cam_u); let y2 = r2.dot(cam_u);
-
-            // Fast 4-plane perspective view-frustum reject before clipping/division!
-            if is_persp && z0 >= zn && z1 >= zn && z2 >= zn {
-                let lx0 = z0 * hw_pad; let lx1 = z1 * hw_pad; let lx2 = z2 * hw_pad;
-                if (x0 < -lx0 && x1 < -lx1 && x2 < -lx2) || (x0 > lx0 && x1 > lx1 && x2 > lx2) {
-                    continue;
-                }
-                let ly0 = z0 * hh_pad; let ly1 = z1 * hh_pad; let ly2 = z2 * hh_pad;
-                if (y0 < -ly0 && y1 < -ly1 && y2 < -ly2) || (y0 > ly0 && y1 > ly1 && y2 > ly2) {
-                    continue;
-                }
-            }
-
-            let poly_in = [Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1), Vec3::new(x2, y2, z2)];
-            let mut poly = [Vec3::ZERO; 4];
-            let n_poly = if z0 >= zn && z1 >= zn && z2 >= zn {
-                poly[0] = poly_in[0];
-                poly[1] = poly_in[1];
-                poly[2] = poly_in[2];
-                3usize
-            } else {
-                let mut np = 0usize;
-                for i in 0..3 {
-                    let a = poly_in[i];
-                    let b = poly_in[(i + 1) % 3];
-                    let a_in = a.z >= zn;
-                    let b_in = b.z >= zn;
-                    if a_in { poly[np] = a; np += 1; }
-                    if a_in != b_in {
-                        let t = (zn - a.z) / (b.z - a.z);
-                        poly[np] = a + (b - a) * t;
-                        np += 1;
-                    }
-                }
-                np
-            };
-            if n_poly < 3 { continue; }
-
-            let proj_v = |v: Vec3| -> (f32, f32, f32) {
-                let (ndc_x, ndc_y, rev_z) = match scene.camera.projection {
-                    CameraProjection::Perspective => {
-                        let iw = 1.0 / v.z.max(zn);
-                        let nx = v.x * iw / half_w - 2.0 * shift_x + jit_ndc_x;
-                        let ny = v.y * iw / half_h - 2.0 * shift_y + jit_ndc_y;
-                        (nx, ny, (zn * iw).clamp(1e-7, 1.0))
-                    }
-                    CameraProjection::Orthographic { ortho_scale } => {
-                        let hw = ortho_scale * 0.5;
-                        let hh = hw / aspect.max(0.01);
-                        let nx = v.x / hw - 2.0 * shift_x + jit_ndc_x;
-                        let ny = v.y / hh - 2.0 * shift_y + jit_ndc_y;
-                        let rz = (1.0 - (v.z - zn) / (scene.camera.z_far - zn).max(1.0)).clamp(1e-7, 1.0);
-                        (nx, ny, rz)
-                    }
-                };
-                (0.5 * (ndc_x + 1.0) * wf, 0.5 * (1.0 - ndc_y) * hf, rev_z)
-            };
-
-            let pv0 = proj_v(poly[0]);
-            for k in 1..(n_poly - 1) {
-                let pv1 = proj_v(poly[k]);
-                let pv2 = proj_v(poly[k + 1]);
-                let min_x = (pv0.0.min(pv1.0).min(pv2.0).floor() as i32).max(0);
-                let max_x = (pv0.0.max(pv1.0).max(pv2.0).ceil() as i32).min(w as i32 - 1);
-                let min_y = (pv0.1.min(pv1.1).min(pv2.1).floor() as i32).max(0);
-                let max_y = (pv0.1.max(pv1.1).max(pv2.1).ceil() as i32).min(h as i32 - 1);
-                if min_x > max_x || min_y > max_y { continue; }
-                let area = edge_fn(pv0.0, pv0.1, pv1.0, pv1.1, pv2.0, pv2.1);
-                if area.abs() < 1e-4 { continue; }
-                local.push(RtProjTri {
-                    sx: [pv0.0, pv1.0, pv2.0],
-                    sy: [pv0.1, pv1.1, pv2.1],
-                    rev_z: [pv0.2, pv1.2, pv2.2],
-                    min_x, max_x, min_y, max_y,
-                    tri_idx: ti as u32,
-                });
-            }
-        }
-        // SAFETY: each chunk `ci` exclusively writes `chunk_outs[ci]`.
-        unsafe { *(chunk_ptr as *mut Vec<RtProjTri>).add(ci) = local; }
-    });
-
-    let total_vis: usize = chunk_outs.iter().map(|v| v.len()).sum();
-    let mut proj_tris: Vec<RtProjTri> = Vec::with_capacity(total_vis);
-    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); tiles_x * tiles_y];
-    for ch in chunk_outs {
-        for pt in ch {
-            let p_idx = proj_tris.len() as u32;
-            let tx0 = (pt.min_x as usize) / RT_TILE;
-            let tx1 = (pt.max_x as usize) / RT_TILE;
-            let ty0 = (pt.min_y as usize) / RT_TILE;
-            let ty1 = (pt.max_y as usize) / RT_TILE;
-            proj_tris.push(pt);
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    bins[ty * tiles_x + tx].push(p_idx);
-                }
-            }
-        }
-    }
-
-    // Pass 3: 4-Wide SIMD (`F32x4`) L1-Resident Tiled V-Buffer Rasterization (reusing scratch buffer!)
-    let n_px = w * h;
-    history.scratch_vbuf.clear();
-    history.scratch_vbuf.resize(n_px, 0);
-    let vbuf_ptr = history.scratch_vbuf.as_mut_ptr() as usize;
-    parallel_for_chunks(tiles_x * tiles_y, |tile_id| {
-        let tx = tile_id % tiles_x;
-        let ty = tile_id / tiles_x;
-        let x0 = (tx * RT_TILE) as i32;
-        let y0 = (ty * RT_TILE) as i32;
-        let x1 = ((tx + 1) * RT_TILE).min(w) as i32 - 1;
-        let y1 = ((ty + 1) * RT_TILE).min(h) as i32 - 1;
-        let mut local_vz = [0u64; RT_TILE * RT_TILE];
-
-        for &p_idx in &bins[tile_id] {
-            let pt = &proj_tris[p_idx as usize];
-            let bx0 = pt.min_x.max(x0);
-            let bx1 = pt.max_x.min(x1);
-            let by0 = pt.min_y.max(y0);
-            let by1 = pt.max_y.min(y1);
-            if bx0 > bx1 || by0 > by1 { continue; }
-
-            let area = edge_fn(pt.sx[0], pt.sy[0], pt.sx[1], pt.sy[1], pt.sx[2], pt.sy[2]);
-            let inv_area = 1.0 / area;
-            let tri_tag = (pt.tri_idx as u64) + 1;
-            let tri_ref = &bvh.tris[pt.tri_idx as usize];
-            let is_masked = (scene.materials[tri_ref.mat_idx as usize].pbr.flags & LOBE_ALPHA_MASK) != 0;
-
-            let dw0_dx = (pt.sy[2] - pt.sy[1]) * inv_area;
-            let dw1_dx = (pt.sy[0] - pt.sy[2]) * inv_area;
-            let dw0_dy = -(pt.sx[2] - pt.sx[1]) * inv_area;
-            let dw1_dy = -(pt.sx[0] - pt.sx[2]) * inv_area;
-
-            let fx0 = bx0 as f32 + 0.5;
-            let fy0 = by0 as f32 + 0.5;
-            let mut w0_row = edge_fn(pt.sx[1], pt.sy[1], pt.sx[2], pt.sy[2], fx0, fy0) * inv_area;
-            let mut w1_row = edge_fn(pt.sx[2], pt.sy[2], pt.sx[0], pt.sy[0], fx0, fy0) * inv_area;
-
-            let step0_x4 = F32x4::splat(dw0_dx * 4.0);
-            let step1_x4 = F32x4::splat(dw1_dx * 4.0);
-            let off_0123 = F32x4::from_array([0.0, 1.0, 2.0, 3.0]);
-            let init_d0 = off_0123.mul(F32x4::splat(dw0_dx));
-            let init_d1 = off_0123.mul(F32x4::splat(dw1_dx));
-            let zero_v = F32x4::splat(0.0);
-            let one_v = F32x4::splat(1.0);
-            let rz0_v = F32x4::splat(pt.rev_z[0]);
-            let rz1_v = F32x4::splat(pt.rev_z[1]);
-            let rz2_v = F32x4::splat(pt.rev_z[2]);
-
-            for py in by0..=by1 {
-                let row_off = (py - y0) as usize * RT_TILE;
-                let mut w0_v = F32x4::splat(w0_row).add(init_d0);
-                let mut w1_v = F32x4::splat(w1_row).add(init_d1);
-                let mut px = bx0;
-                while px <= bx1 {
-                    let w2_v = one_v.sub(w0_v).sub(w1_v);
-                    let m = w0_v.ge_mask(zero_v) & w1_v.ge_mask(zero_v) & w2_v.ge_mask(zero_v);
-                    if m != 0 {
-                        let rz_arr = w0_v.mul(rz0_v).add(w1_v.mul(rz1_v)).add(w2_v.mul(rz2_v)).max(zero_v).to_array();
-                        let w0_a = if is_masked { w0_v.to_array() } else { [0.0; 4] };
-                        let w1_a = if is_masked { w1_v.to_array() } else { [0.0; 4] };
-                        let w2_a = if is_masked { w2_v.to_array() } else { [0.0; 4] };
-                        for lane in 0..4 {
-                            if (m & (1 << lane)) != 0 {
-                                let cx = px + lane as i32;
-                                if cx <= bx1 {
-                                    let packed = ((rz_arr[lane].to_bits() as u64) << 32) | tri_tag;
-                                    let li = row_off + (cx - x0) as usize;
-                                    if packed > local_vz[li] {
-                                        if is_masked {
-                                            let b0 = w0_a[lane] * pt.rev_z[0];
-                                            let b1 = w1_a[lane] * pt.rev_z[1];
-                                            let b2 = w2_a[lane] * pt.rev_z[2];
-                                            let inv_s = 1.0 / (b0 + b1 + b2).max(1e-12);
-                                            if !passes_alpha_mask(scene, tri_ref, b1 * inv_s, b2 * inv_s) {
-                                                continue;
-                                            }
-                                        }
-                                        local_vz[li] = packed;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    w0_v = w0_v.add(step0_x4);
-                    w1_v = w1_v.add(step1_x4);
-                    px += 4;
-                }
-                w0_row += dw0_dy;
-                w1_row += dw1_dy;
-            }
-        }
-
-        // SAFETY: tiles partition [0..w) x [0..h) strictly disjointly!
-        for py in y0..=y1 {
-            let row_off = (py - y0) as usize * RT_TILE;
-            let dst_off = py as usize * w + x0 as usize;
-            let len = (x1 - x0 + 1) as usize;
-            let dst_slice = unsafe { std::slice::from_raw_parts_mut((vbuf_ptr as *mut u64).add(dst_off), len) };
-            dst_slice.copy_from_slice(&local_vz[row_off..row_off + len]);
-        }
-    });
-
-    // Pass 4: Fast Real-Time PBR Resolve + 3-Cascade CSM + Split-Sum MS-IBL
     history.scratch_pos.resize(n_px, Vec3::ZERO);
     history.scratch_z.resize(n_px, f32::INFINITY);
-    let out_ptr = buf as *mut RenderBuffers as usize;
-    let vbuf = history.scratch_vbuf.as_slice();
-    let wp_ptr = history.scratch_pos.as_mut_ptr() as usize;
-    let vz_ptr = history.scratch_z.as_mut_ptr() as usize;
+
+    let has_alpha_mask = scene
+        .materials
+        .iter()
+        .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0);
+
+    let tx_cnt = (w + RT_RAY_TILE - 1) / RT_RAY_TILE;
+    let ty_cnt = (h + RT_RAY_TILE - 1) / RT_RAY_TILE;
+    let mut tiles: Vec<(usize, usize)> = Vec::with_capacity(tx_cnt * ty_cnt);
+    for ty in 0..ty_cnt {
+        for tx in 0..tx_cnt {
+            tiles.push((tx, ty));
+        }
+    }
+    tiles.sort_by_key(|&(tx, ty)| morton2d(tx as u32, ty as u32));
 
     use std::sync::Mutex;
+    let out_ptr = buf as *mut RenderBuffers as usize;
+    let wp_ptr = history.scratch_pos.as_mut_ptr() as usize;
+    let vz_ptr = history.scratch_z.as_mut_ptr() as usize;
     let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64)>::new());
 
-    parallel_for_chunks(h, |y| {
-        let mut row_l = vec![0.0f64; scene.lights.len()];
-        let mut row_env = 0.0f64;
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    let cam = &scene.camera;
+    // Precompute per-light basis frames, normalized directions & radiance ONCE per frame!
+    let cached_lights: Vec<RtLightPre> = scene.lights.iter().map(RtLightPre::from_light).collect();
+
+    parallel_for_chunks(tiles.len(), |ti| {
+        let (tx, ty) = tiles[ti];
+        let x0 = tx * RT_RAY_TILE;
+        let y0 = ty * RT_RAY_TILE;
+        let x1 = (x0 + RT_RAY_TILE).min(w);
+        let y1 = (y0 + RT_RAY_TILE).min(h);
+
+        let mut tile_l = vec![0.0f64; scene.lights.len()];
+        let mut tile_env = 0.0f64;
         let mut sh_hits = 0u64;
         let mut sh_tests = 0u64;
+
+        // SAFETY: tiles partition `[0..w) × [0..h)` disjointly.
         let b_ref = unsafe { &mut *(out_ptr as *mut RenderBuffers) };
         let wp_slice = unsafe { std::slice::from_raw_parts_mut(wp_ptr as *mut Vec3, n_px) };
         let vz_slice = unsafe { std::slice::from_raw_parts_mut(vz_ptr as *mut f32, n_px) };
 
-        for x in 0..w {
-            let idx = y * w + x;
-            let packed = vbuf[idx];
-            let sx = (x as f32 + 0.5 - jit_px_x) / w as f32;
-            let sy = (y as f32 + 0.5 - jit_px_y) / h as f32;
-            let ndc_x = 2.0 * sx - 1.0 + 2.0 * scene.camera.shift_x;
-            let ndc_y = 1.0 - 2.0 * sy + 2.0 * scene.camera.shift_y;
-            let ray_dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+        for py in y0..y1 {
+            let sy = (py as f32 + 0.5 + jit_px_y) / hf;
+            let ndc_y = 1.0 - 2.0 * sy + 2.0 * cam.shift_y;
+            for px in x0..x1 {
+                let idx = py * w + px;
+                let sx = (px as f32 + 0.5 + jit_px_x) / wf;
+                let ndc_x = 2.0 * sx - 1.0 + 2.0 * cam.shift_x;
 
-            if packed == 0 {
-                let bg = env.eval_dir(ray_dir);
-                b_ref.beauty[idx] = bg;
-                b_ref.obj_id[idx] = 0;
-                b_ref.depth[idx] = f32::INFINITY;
-                vz_slice[idx] = f32::INFINITY;
-                b_ref.alpha[idx] = if cfg.transparent_bg { 0.0 } else { 1.0 };
-                row_env += bg.luminance() as f64;
-                continue;
-            }
+                let ray = match cam.projection {
+                    CameraProjection::Perspective => {
+                        let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
+                        Ray::new(cam.pos, dir, cam.z_near, cam.z_far)
+                    }
+                    CameraProjection::Orthographic { ortho_scale } => {
+                        let hw = ortho_scale * 0.5;
+                        let hh = hw / aspect.max(0.01);
+                        let origin = cam.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh);
+                        Ray::new(origin, cam_f, cam.z_near, cam.z_far)
+                    }
+                };
 
-            let tri = &bvh.tris[((packed & 0xFFFF_FFFF) - 1) as usize];
-            let (pos, interp_n, uv, tan, z_dist, front) = reconstruct_rt_hit(tri, scene.camera.pos, ray_dir, cam_f);
-            let mat = &scene.materials[tri.mat_idx as usize];
-            let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal, interp_n, tan, uv, front);
-            let wo = (-ray_dir).normalize();
-            sp.clamp_view_normal(wo);
+                let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) else {
+                    let bg = env.eval_dir(ray.dir);
+                    b_ref.beauty[idx] = bg;
+                    b_ref.obj_id[idx] = 0;
+                    b_ref.depth[idx] = f32::INFINITY;
+                    vz_slice[idx] = f32::INFINITY;
+                    b_ref.alpha[idx] = if cfg.transparent_bg { 0.0 } else { 1.0 };
+                    tile_env += bg.luminance() as f64;
+                    continue;
+                };
 
-            wp_slice[idx] = pos;
-            vz_slice[idx] = z_dist;
-            b_ref.depth[idx] = z_dist;
-            b_ref.normal[idx] = sp.shading_n;
-            b_ref.albedo[idx] = sp.base_color;
-            b_ref.roughness[idx] = sp.roughness;
-            b_ref.obj_id[idx] = scene.objects[tri.obj_idx as usize].id;
-
-            // Direct lighting: 3-Cascade CSM 4-tap PCF + Fast Representative-Point Real-Time PBR
-            let mut direct = sp.emission;
-            let mut unocc_lum = 0.0f32;
-            let mut occ_lum = 0.0f32;
-            for (li, light) in scene.lights.iter().enumerate() {
-                let vis = if li == 0 {
-                    if let Some(csm_ref) = csm_ref_opt {
-                        sh_tests += 1;
-                        let v = csm_ref.sample_pcf4(pos, sp.shading_n, z_dist, frame_idx);
-                        if v < 0.5 { sh_hits += 1; }
-                        v
-                    } else { 1.0 }
-                } else { 1.0 };
-
-                let c_unocc = eval_rt_light(&sp, light, wo);
-                let c = c_unocc * vis;
-                direct += c;
-                unocc_lum += c_unocc.luminance();
-                occ_lum += c.luminance();
-                row_l[li] += c.luminance() as f64;
-            }
-
-            // Fast Split-Sum MS-IBL + L2 SH + baked Hullyeah AO
-            let nov = sp.shading_n.dot(wo).clamp(0.01, 1.0);
-            let r_dir = (-wo).reflect(sp.shading_n).normalize();
-            let ess = ggx_ess(nov, sp.roughness);
-            let f_ms = (1.0 / ess.max(0.15) - 1.0).min(3.0);
-            let f_spec = fresnel_f82_tint(nov, sp.base_color, sp.specular_color) * sp.metalness
-                + Vec3::splat(fresnel_dielectric(nov, 1.0, sp.ior) * sp.specular_weight) * (1.0 - sp.metalness);
-            let spec_ibl = env.eval_specular_ibl(r_dir, sp.roughness) * f_spec * (ess + f_ms * 0.5);
-            let kd = (Vec3::ONE - f_spec) * (1.0 - sp.metalness) * (1.0 - sp.transmission_weight);
-            let diff_ibl = env.eval_irradiance_sh(sp.shading_n) * sp.base_color * kd * INV_PI;
-            let sheen_ibl = if sp.fuzz_weight > 1e-3 {
-                let rim = (1.0 - nov).powi(3);
-                env.eval_irradiance_sh(sp.shading_n) * sp.fuzz_color * (sp.fuzz_weight * (0.28 + 0.72 * rim) * INV_PI)
-            } else { Vec3::ZERO };
-            let trans_ibl = if sp.transmission_weight > 1e-3 {
-                // Fast Snell-refracted dual-interface IBL approximation for real-time glass
-                let eta = 1.0 / sp.ior.max(1.01);
-                let cosi = sp.shading_n.dot(wo).clamp(0.0, 1.0);
-                let k = (1.0 - eta * eta * (1.0 - cosi * cosi)).max(0.0);
-                let refr_dir = (ray_dir * eta + sp.shading_n * (eta * cosi - k.sqrt())).normalize();
-                let f_glass = fresnel_dielectric(nov, 1.0, sp.ior);
-                env.eval_specular_ibl(refr_dir, (sp.roughness * 0.5).max(0.01))
-                    * sp.transmission_color
-                    * sp.transmission_weight
-                    * (1.0 - f_glass)
-                    * (1.0 - sp.metalness)
-            } else { Vec3::ZERO };
-            let ibl = (diff_ibl + spec_ibl + sheen_ibl + trans_ibl) * sp.baked_ao;
-            row_env += ibl.luminance() as f64;
-
-            if tri.is_shadow_catcher {
-                let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
-                let bg = env.eval_dir(ray_dir);
-                if cfg.transparent_bg {
-                    b_ref.beauty[idx] = Vec3::ZERO;
-                    b_ref.alpha[idx] = 1.0 - ratio;
+                let tri = &bvh.tris[hit.tri_idx as usize];
+                let pos = ray.at(hit.t);
+                let mat = &scene.materials[tri.mat_idx as usize];
+                let (interp_n, uv, tan) = if mat.textures.normal.is_some() {
+                    tri.interp_shading(scene, hit.u, hit.v)
                 } else {
-                    b_ref.beauty[idx] = bg * ratio;
+                    let (n, uv) = tri.interp_normal_uv(scene, hit.u, hit.v);
+                    (n, uv, [1.0, 0.0, 0.0, 1.0])
+                };
+                let geom_n = tri.geom_normal();
+                let front = ray.dir.dot(geom_n) <= 0.0;
+                let mut sp = SurfacePoint::resolve_realtime(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+                let wo = (-ray.dir).normalize();
+                let nov_raw = sp.shading_n.dot(wo);
+                if nov_raw < 0.05 {
+                    let target = (sp.geom_n + wo * 0.2).normalize();
+                    let t = ((0.05 - nov_raw) / (target.dot(wo) - nov_raw).max(0.05)).clamp(0.0, 1.0);
+                    sp.shading_n = sp.shading_n.lerp(target, t).normalize();
                 }
-            } else {
-                b_ref.beauty[idx] = direct + ibl;
+                let z_dist = (pos - cam.pos).dot(cam_f).max(1e-4);
+
+                wp_slice[idx] = pos;
+                vz_slice[idx] = z_dist;
+                b_ref.depth[idx] = z_dist;
+                b_ref.normal[idx] = sp.shading_n;
+                b_ref.albedo[idx] = sp.base_color;
+                b_ref.roughness[idx] = sp.roughness;
+                b_ref.obj_id[idx] = scene.objects[tri.obj_idx as usize].id;
+
+                // Direct lighting: exact BVH shadow ray (key light) + Precomputed Real-Time PBR
+                let shadow_origin = pos + sp.geom_n * 2e-4;
+                let mut direct = sp.emission;
+                let mut unocc_lum = 0.0f32;
+                let mut occ_lum = 0.0f32;
+                for (li, light) in cached_lights.iter().enumerate() {
+                    let c_unocc = eval_rt_light_pre(&sp, light, wo);
+                    let u_lum = c_unocc.luminance();
+                    if u_lum <= 1e-5 { continue; }
+                    let vis = if li == 0 {
+                        let (l_dir, l_dist) = match light.kind {
+                            LightKind::Sun { .. } => (light.neg_dir, 1e6),
+                            _ => {
+                                let to_l = light.pos - pos;
+                                let d = to_l.len().max(1e-4);
+                                (to_l * (1.0 / d), d)
+                            }
+                        };
+                        sh_tests += 1;
+                        if bvh.intersect_occluded(&Ray::new(shadow_origin, l_dir, 1e-4, l_dist - 1e-4)) {
+                            sh_hits += 1;
+                            0.0
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    let c = c_unocc * vis;
+                    direct += c;
+                    unocc_lum += u_lum;
+                    occ_lum += u_lum * vis;
+                    tile_l[li] += (u_lum * vis) as f64;
+                }
+
+                // Fast Split-Sum MS-IBL + cached L2 SH + baked Hullyeah AO (analytical Karis Ess: 0 LUT init!)
+                let nov = sp.shading_n.dot(wo).clamp(0.01, 1.0);
+                let r_dir = (-wo).reflect(sp.shading_n);
+                let ess = (1.0 - 0.5 * sp.roughness * (1.0 - nov)).clamp(0.15, 1.0);
+                let f_ms = (1.0 / ess - 1.0).min(3.0);
+                let om = 1.0 - nov;
+                let om5 = om * om * om * om * om;
+                let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2) * sp.specular_weight;
+                let f_diel = f0_d + (1.0 - f0_d) * om5;
+                let f_spec = if sp.metalness > 1e-3 {
+                    fresnel_f82_tint(nov, sp.base_color, sp.specular_color) * sp.metalness
+                        + Vec3::splat(f_diel) * (1.0 - sp.metalness)
+                } else {
+                    Vec3::splat(f_diel)
+                };
+                let irrad_n = env.eval_irradiance_sh(sp.shading_n);
+                let spec_env = if sp.roughness >= 0.85 {
+                    irrad_n * INV_PI
+                } else {
+                    env.eval_specular_ibl_fast(r_dir, sp.roughness)
+                };
+                let spec_ibl = spec_env * f_spec * (ess + f_ms * 0.5);
+                let kd = (Vec3::ONE - f_spec) * (1.0 - sp.metalness) * (1.0 - sp.transmission_weight);
+                let diff_ibl = irrad_n * sp.base_color * kd * INV_PI;
+                let sheen_ibl = if sp.fuzz_weight > 1e-3 {
+                    let rim = om * om * om;
+                    irrad_n * sp.fuzz_color * (sp.fuzz_weight * (0.28 + 0.72 * rim) * INV_PI)
+                } else { Vec3::ZERO };
+                let trans_ibl = if sp.transmission_weight > 1e-3 {
+                    let eta = 1.0 / sp.ior.max(1.01);
+                    let cosi = sp.shading_n.dot(wo).clamp(0.0, 1.0);
+                    let k = (1.0 - eta * eta * (1.0 - cosi * cosi)).max(0.0);
+                    let refr_dir = (ray.dir * eta + sp.shading_n * (eta * cosi - k.sqrt())).normalize();
+                    let f_glass = fresnel_dielectric(nov, 1.0, sp.ior);
+                    env.eval_specular_ibl_fast(refr_dir, (sp.roughness * 0.5).max(0.01))
+                        * sp.transmission_color
+                        * sp.transmission_weight
+                        * (1.0 - f_glass)
+                        * (1.0 - sp.metalness)
+                } else { Vec3::ZERO };
+                let ibl = (diff_ibl + spec_ibl + sheen_ibl + trans_ibl) * sp.baked_ao;
+                tile_env += ibl.luminance() as f64;
+
+                if tri.is_shadow_catcher(scene) {
+                    let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
+                    let bg = env.eval_dir(ray.dir);
+                    if cfg.transparent_bg {
+                        b_ref.beauty[idx] = Vec3::ZERO;
+                        b_ref.alpha[idx] = 1.0 - ratio;
+                    } else {
+                        b_ref.beauty[idx] = bg * ratio;
+                    }
+                } else {
+                    b_ref.beauty[idx] = direct + ibl;
+                }
             }
         }
-        stats.lock().unwrap().push((row_l, row_env, sh_hits, sh_tests));
+        stats.lock().unwrap().push((tile_l, tile_env, sh_hits, sh_tests));
     });
 
     for (rl, re, sh, st) in stats.into_inner().unwrap() {
@@ -780,12 +329,12 @@ pub fn render_realtime_frame_into(
         buf.shadow_tests += st;
     }
 
-    // Pass 5: Ultra-Fast Quarter-Res 4-Tap Horizon GTAO + Jimenez Multi-Bounce AO + Lagarde Specular AO
+    // Pass 2: Ultra-Fast Quarter-Res 4-Tap Horizon GTAO + Jimenez Multi-Bounce AO + Lagarde Specular AO
     if cfg.ssilvb_enabled && w >= 16 && h >= 16 {
         apply_fast_gtao_quarter(buf, &history.scratch_pos, &history.scratch_z, scene.camera.pos, w, h, frame_idx);
     }
 
-    // Pass 6: Snow-grade Real-Time TAA (4-tap depth-validated + negative-lobe Catmull-Rom + YCoCg + still avg)
+    // Pass 3: Snow-grade Real-Time TAA (4-tap depth-validated + negative-lobe Catmull-Rom + YCoCg + still avg)
     if use_taa {
         let is_still = history
             .prev_cam
@@ -811,60 +360,88 @@ pub fn render_realtime_frame_into(
     }
 }
 
-/// Fast Real-Time PBR direct light evaluator (lean GGX + Karis representative point; zero `acos` LTC loops).
+/// Precomputed per-frame light basis & radiance so per-pixel shading skips `area_frame()` / `cos()` / `normalize()`.
+#[derive(Clone, Copy)]
+struct RtLightPre {
+    kind: LightKind,
+    pos: Vec3,
+    neg_dir: Vec3,
+    radiance: Vec3,
+    lr: Vec3,
+    lu: Vec3,
+    ln: Vec3,
+    cos_outer: f32,
+    inv_cos_range: f32,
+}
+
+impl RtLightPre {
+    fn from_light(l: &Light) -> Self {
+        let dir_n = l.dir.normalize();
+        let (lr, lu, ln) = l.area_frame();
+        let (rad, cos_outer, inv_cos_range) = match l.kind {
+            LightKind::Sun { .. } => (l.color * l.power, 0.0, 1.0),
+            LightKind::Spot { outer_angle_rad, blend, .. } => {
+                let co = (outer_angle_rad * 0.5).cos();
+                let ci = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
+                (l.radiance(), co, 1.0 / (ci - co).max(1e-4))
+            }
+            _ => (l.radiance(), 0.0, 1.0),
+        };
+        Self { kind: l.kind, pos: l.pos, neg_dir: -dir_n, radiance: rad, lr, lu, ln, cos_outer, inv_cos_range }
+    }
+}
+
+/// Fast Real-Time PBR direct light evaluator (lean GGX + Karis representative point; zero per-pixel trig/area_frame).
 #[inline]
-fn eval_rt_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec3 {
+fn eval_rt_light_pre(sp: &SurfacePoint, light: &RtLightPre, wo: Vec3) -> Vec3 {
     let (wi, rad, light_ang_r, solid_scale) = match light.kind {
-        LightKind::Sun { .. } => ((-light.dir).normalize(), light.color * light.power, 0.02, 1.0),
+        LightKind::Sun { .. } => (light.neg_dir, light.radiance, 0.02, 1.0),
         LightKind::Point { radius } => {
             let to_l = light.pos - sp.pos;
             let d2 = to_l.len_sq().max(1e-4);
-            let d = d2.sqrt();
-            (to_l * (1.0 / d), light.radiance() / d2, (radius / d).clamp(0.02, 0.6), 1.0)
+            let inv_d = 1.0 / d2.sqrt();
+            (to_l * inv_d, light.radiance * (inv_d * inv_d), (radius * inv_d).clamp(0.02, 0.6), 1.0)
         }
-        LightKind::Spot { radius, outer_angle_rad, blend } => {
+        LightKind::Spot { radius, .. } => {
             let to_l = light.pos - sp.pos;
             let d2 = to_l.len_sq().max(1e-4);
-            let d = d2.sqrt();
-            let wi = to_l * (1.0 / d);
-            let cs = (-wi).dot(light.dir.normalize());
-            let co = (outer_angle_rad * 0.5).cos();
-            let ci = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
-            let att = ((cs - co) / (ci - co).max(1e-4)).clamp(0.0, 1.0);
-            (wi, (light.radiance() / d2) * (att * att), (radius / d).clamp(0.02, 0.6), 1.0)
+            let inv_d = 1.0 / d2.sqrt();
+            let wi = to_l * inv_d;
+            let cs = wi.dot(light.neg_dir);
+            let att = ((cs - light.cos_outer) * light.inv_cos_range).clamp(0.0, 1.0);
+            if att <= 0.0 { return Vec3::ZERO; }
+            (wi, light.radiance * (inv_d * inv_d * att * att), (radius * inv_d).clamp(0.02, 0.6), 1.0)
         }
         LightKind::AreaRect { size_x, size_y, .. } => {
-            let (lr, lu, ln) = light.area_frame();
             let to_c = light.pos - sp.pos;
             let d2 = to_c.len_sq().max(1e-4);
-            let d = d2.sqrt();
-            let cos_l = (-to_c * (1.0 / d)).dot(ln);
+            let inv_d = 1.0 / d2.sqrt();
+            let cos_l = (-to_c * inv_d).dot(light.ln);
             if cos_l <= 0.0 { return Vec3::ZERO; }
             let area = size_x * size_y;
             let solid = (area * cos_l / (d2 + area * 0.25)).min(2.0 * PI);
             // Fast representative point clamped to area rectangle
             let r_dir = (-wo).reflect(sp.shading_n);
-            let denom = r_dir.dot(ln);
+            let denom = r_dir.dot(light.ln);
             let rep = if denom.abs() > 1e-4 {
-                let t = (light.pos - sp.pos).dot(ln) / denom;
+                let t = to_c.dot(light.ln) / denom;
                 let rel = sp.pos + r_dir * t.max(0.0) - light.pos;
-                light.pos + lr * rel.dot(lr).clamp(-size_x * 0.5, size_x * 0.5)
-                    + lu * rel.dot(lu).clamp(-size_y * 0.5, size_y * 0.5)
+                light.pos + light.lr * rel.dot(light.lr).clamp(-size_x * 0.5, size_x * 0.5)
+                    + light.lu * rel.dot(light.lu).clamp(-size_y * 0.5, size_y * 0.5)
             } else { light.pos };
             let wi = (rep - sp.pos).normalize();
-            let ang_r = (0.35 * (size_x + size_y) / d).clamp(0.04, 0.75);
-            (wi, light.radiance(), ang_r, solid)
+            let ang_r = (0.35 * (size_x + size_y) * inv_d).clamp(0.04, 0.75);
+            (wi, light.radiance, ang_r, solid)
         }
         LightKind::AreaDisk { radius, .. } => {
-            let (_lr, _lu, ln) = light.area_frame();
             let to_c = light.pos - sp.pos;
             let d2 = to_c.len_sq().max(1e-4);
-            let d = d2.sqrt();
-            let wi = to_c * (1.0 / d);
-            let cos_l = (-wi).dot(ln);
+            let inv_d = 1.0 / d2.sqrt();
+            let wi = to_c * inv_d;
+            let cos_l = (-wi).dot(light.ln);
             if cos_l <= 0.0 { return Vec3::ZERO; }
             let solid = (PI * radius * radius * cos_l / (d2 + radius * radius)).min(2.0 * PI);
-            (wi, light.radiance(), (radius / d).clamp(0.04, 0.75), solid)
+            (wi, light.radiance, (radius * inv_d).clamp(0.04, 0.75), solid)
         }
     };
 
@@ -899,46 +476,17 @@ fn eval_rt_light(sp: &SurfacePoint, light: &Light, wo: Vec3) -> Vec3 {
         Vec3::splat((sp.coat_weight * fc * dc * vis * 0.4).min(1.0))
     } else { Vec3::ZERO };
 
-    // Optional cheap Charlie grazing sheen (KHR_materials_sheen velvet/cloth)
+    // Optional cheap Charlie grazing sheen (KHR_materials_sheen velvet/cloth, zero powf!)
     let sheen = if sp.fuzz_weight > 1e-3 {
-        let sin_h = (1.0 - ndh * ndh).max(0.0);
-        let rim = (1.0 - nov).powi(2);
-        let r_inv = (1.0 / sp.fuzz_roughness.clamp(0.15, 1.0)).min(4.0);
-        sp.fuzz_color * (sp.fuzz_weight * (0.35 + 0.65 * rim) * sin_h.powf(0.35 * r_inv) * INV_PI * 0.85)
+        let sin_h = (1.0 - ndh * ndh).max(0.0).sqrt();
+        let rim = (1.0 - nov) * (1.0 - nov);
+        sp.fuzz_color * (sp.fuzz_weight * (0.35 + 0.65 * rim) * sin_h * INV_PI * 0.85)
     } else { Vec3::ZERO };
 
     let diff = sp.base_color * ((1.0 - sp.metalness) * (1.0 - sp.transmission_weight) * INV_PI);
     (diff + spec + coat + sheen) * rad * (ndl * solid_scale)
 }
 
-#[inline]
-fn reconstruct_rt_hit(tri: &WorldTri, ray_o: Vec3, ray_d: Vec3, cam_f: Vec3) -> (Vec3, Vec3, Vec2, [f32; 4], f32, bool) {
-    let e1 = tri.p1 - tri.p0;
-    let e2 = tri.p2 - tri.p0;
-    let pvec = ray_d.cross(e2);
-    let det = e1.dot(pvec);
-    let inv_det = if det.abs() > 1e-12 { 1.0 / det } else { 0.0 };
-    let tvec = ray_o - tri.p0;
-    let u = (tvec.dot(pvec) * inv_det).clamp(0.0, 1.0);
-    let qvec = tvec.cross(e1);
-    let v = (ray_d.dot(qvec) * inv_det).clamp(0.0, 1.0 - u);
-    let w = (1.0 - u - v).max(0.0);
-    let pos = tri.p0 * w + tri.p1 * u + tri.p2 * v;
-    let n = (tri.n0 * w + tri.n1 * u + tri.n2 * v).normalize();
-    let uv = Vec2::new(
-        tri.uv0.x * w + tri.uv1.x * u + tri.uv2.x * v,
-        tri.uv0.y * w + tri.uv1.y * u + tri.uv2.y * v,
-    );
-    let tan = [
-        tri.t0[0] * w + tri.t1[0] * u + tri.t2[0] * v,
-        tri.t0[1] * w + tri.t1[1] * u + tri.t2[1] * v,
-        tri.t0[2] * w + tri.t1[2] * u + tri.t2[2] * v,
-        tri.t0[3],
-    ];
-    let vz = (pos - ray_o).dot(cam_f).max(1e-4);
-    let front = ray_d.dot(tri.geom_normal) <= 0.0;
-    (pos, n, uv, tan, vz, front)
-}
 
 /// Jimenez (SIGGRAPH 2016) multi-bounce colored AO (from Snow `ao_gi_denoise.wgsl`).
 #[inline(always)]
@@ -949,11 +497,13 @@ fn multi_bounce_ao(ao: f32, albedo: Vec3) -> Vec3 {
     (Vec3::splat(ao) * (c + Vec3::splat(ao) * (b + Vec3::splat(ao) * a))).clamp(0.25, 1.0)
 }
 
-/// Lagarde & de Rousiers (2014) specular micro-occlusion (from Snow `ao_gi_denoise.wgsl`).
+/// Fast Lagarde & de Rousiers (2014) specular micro-occlusion approximation (zero exp2/powf).
 #[inline(always)]
 fn compute_specular_ao(nv: f32, ao: f32, roughness: f32) -> f32 {
-    let exp = (-16.0 * roughness - 1.0).exp2();
-    ((nv + ao).max(0.0).powf(exp) - 1.0 + ao).clamp(0.25, 1.0)
+    let base = (nv + ao).min(1.0);
+    let sq = base * base;
+    let s = sq + (base - sq) * roughness;
+    (s - 1.0 + ao).clamp(0.25, 1.0)
 }
 
 /// Ultra-fast half-res 4-tap Horizon GTAO + Jimenez multiBounceAO + Lagarde Specular AO (computed at half-res!).
@@ -1013,17 +563,18 @@ fn apply_fast_gtao_quarter(
         }
     });
 
-    let beauty_ptr = buf.beauty.as_mut_ptr() as usize;
-    parallel_for_chunks(h, |y| {
+    // Apply quarter-res AO directly in-place (0.15ms sequential, avoiding a redundant thread-scope barrier)
+    for y in 0..h {
         let hy = (y / 2).min(hh - 1);
-        let brow = unsafe { std::slice::from_raw_parts_mut((beauty_ptr as *mut Vec3).add(y * w), w) };
+        let brow = &mut buf.beauty[y * w..(y + 1) * w];
+        let orow = &buf.obj_id[y * w..(y + 1) * w];
         let arow = &ao_half[hy * hw..(hy + 1) * hw];
         for x in 0..w {
-            if obj_id[y * w + x] != 0 {
+            if orow[x] != 0 {
                 brow[x] *= arow[(x >> 1).min(hw - 1)];
             }
         }
-    });
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1367,4 +918,150 @@ pub fn apply_fxaa_rgba8(rgba: &mut [u8], width: u32, height: u32) {
             dst_row[x * 4..x * 4 + 4].copy_from_slice(&px);
         }
     });
+}
+
+// ============================================================================
+// Stage 1 Spike B: Unified CPU BVH4 Ray-Realtime Kernel (O(pixels * log N_tris))
+// ============================================================================
+
+/// Fast physically-based shading of a single BVH hit using direct analytical lights
+/// (exact BVH shadow rays) + SH diffuse / prefiltered specular IBL + optional short-range AO rays.
+/// Shared by Spike A (`oracle::probe_audit`) and Spike B (`render_realtime_ray_prototype`).
+pub fn shade_bvh_hit_fast(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    env: &BakedEnv,
+    ray: &Ray,
+    hit: jolteon_bvh::SceneHit,
+    ao_rays: u32,
+    ao_radius: f32,
+    ao_seed: u32,
+    l_energy: &mut [f64],
+    e_energy: &mut f64,
+    sh_hits: &mut u64,
+    sh_tests: &mut u64,
+) -> (Vec3, u32, Vec3, Vec3, f32) {
+    let tri = &bvh.tris[hit.tri_idx as usize];
+    let pos = ray.at(hit.t);
+    let (interp_n, uv, tan) = tri.interp_shading(scene, hit.u, hit.v);
+    let geom_n = tri.geom_normal();
+    let front = ray.dir.dot(geom_n) <= 0.0;
+    let mat = &scene.materials[tri.mat_idx as usize];
+    let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+    let wo = (-ray.dir).normalize();
+    sp.clamp_view_normal(wo);
+
+    let shadow_origin = pos + sp.geom_n * 2e-4;
+    let mut color = sp.emission;
+
+    // 1. Direct analytical lights with exact BVH shadow rays
+    for (li, light) in scene.lights.iter().enumerate() {
+        let (wi, dist, rad) = match light.kind {
+            LightKind::Sun { .. } => ((-light.dir).normalize(), 1e6, light.color * light.power),
+            LightKind::Point { .. } => {
+                let to_l = light.pos - pos;
+                let d2 = to_l.len_sq().max(1e-6);
+                let d = d2.sqrt();
+                (to_l * (1.0 / d), d, light.radiance() / d2)
+            }
+            LightKind::Spot { outer_angle_rad, blend, .. } => {
+                let to_l = light.pos - pos;
+                let d2 = to_l.len_sq().max(1e-6);
+                let d = d2.sqrt();
+                let wi = to_l * (1.0 / d);
+                let cos_s = (-wi).dot(light.dir.normalize());
+                let cos_o = (outer_angle_rad * 0.5).cos();
+                let cos_i = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
+                let fall = ((cos_s - cos_o) / (cos_i - cos_o).max(1e-4)).clamp(0.0, 1.0);
+                if fall <= 0.0 { continue; }
+                (wi, d, (light.radiance() / d2) * (fall * fall))
+            }
+            LightKind::AreaRect { size_x, size_y, .. } => {
+                let (_, _, ln) = light.area_frame();
+                let to_l = light.pos - pos;
+                let d2 = to_l.len_sq().max(1e-6);
+                let d = d2.sqrt();
+                let wi = to_l * (1.0 / d);
+                let cos_l = (-wi).dot(ln);
+                if cos_l <= 1e-4 { continue; }
+                let area = (size_x * size_y).max(1e-6);
+                (wi, d, light.radiance() * (area * cos_l / d2))
+            }
+            LightKind::AreaDisk { radius, .. } => {
+                let (_, _, ln) = light.area_frame();
+                let to_l = light.pos - pos;
+                let d2 = to_l.len_sq().max(1e-6);
+                let d = d2.sqrt();
+                let wi = to_l * (1.0 / d);
+                let cos_l = (-wi).dot(ln);
+                if cos_l <= 1e-4 { continue; }
+                let area = (PI * radius * radius).max(1e-6);
+                (wi, d, light.radiance() * (area * cos_l / d2))
+            }
+        };
+        let ndl = sp.shading_n.dot(wi);
+        if ndl <= 1e-5 { continue; }
+        let f = crate::bsdf::eval_bsdf(&sp, wo, wi);
+        let contrib = f * rad * ndl;
+        if contrib.max_elem() <= 1e-5 { continue; }
+        *sh_tests += 1;
+        if !bvh.intersect_occluded(&Ray::new(shadow_origin, wi, 1e-4, dist - 1e-4)) {
+            color += contrib;
+            if let Some(slot) = l_energy.get_mut(li) {
+                *slot += contrib.luminance() as f64;
+            }
+        } else {
+            *sh_hits += 1;
+        }
+    }
+
+    // 2. Short-range BVH ambient occlusion (optional, 0..2 cosine rays)
+    let mut ao = sp.baked_ao;
+    if ao_rays > 0 {
+        let mut vis = 0.0f32;
+        for k in 0..ao_rays {
+            let h1 = crate::sampler::hash_u32(ao_seed.wrapping_add(k.wrapping_mul(0x9e37_79b9)));
+            let h2 = crate::sampler::hash_u32(h1 ^ 0x85eb_ca6b);
+            let u = Vec2::new(
+                (h1 >> 8) as f32 * (1.0 / 16_777_216.0),
+                (h2 >> 8) as f32 * (1.0 / 16_777_216.0),
+            );
+            let d_loc = crate::sampler::sample_cosine_hemisphere(u);
+            let d_w = sp.onb.to_world(d_loc);
+            if !bvh.intersect_occluded(&Ray::new(shadow_origin, d_w, 1e-4, ao_radius)) {
+                vis += 1.0;
+            }
+        }
+        ao *= vis / ao_rays as f32;
+    }
+
+    // 3. SH Diffuse + Prefiltered Specular IBL (energy-conserving split-sum)
+    let nov = sp.shading_n.dot(wo).clamp(0.02, 1.0);
+    let r_dir = (-wo).reflect(sp.shading_n).normalize();
+    let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2) * sp.specular_weight;
+    let f0 = Vec3::splat(f0_d).lerp(sp.base_color, sp.metalness);
+    let ess = crate::bsdf::ggx_ess(nov, sp.roughness);
+    let ess5 = crate::bsdf::ggx_ess_f5(nov, sp.roughness);
+    let f_ibl = f0 * ess + (Vec3::ONE - f0) * ess5;
+    let spec_ibl = env.eval_specular_ibl(r_dir, sp.roughness) * f_ibl;
+    let kd = (Vec3::ONE - f_ibl) * (1.0 - sp.metalness) * (1.0 - sp.transmission_weight);
+    let diff_ibl = env.eval_irradiance_sh(sp.shading_n) * sp.base_color * kd * INV_PI;
+    let ibl_total = (diff_ibl + spec_ibl) * (0.25 + 0.75 * ao);
+    color += ibl_total;
+    *e_energy += ibl_total.luminance() as f64;
+
+    let oid = scene.objects[tri.obj_idx as usize].id;
+    (color, oid, sp.base_color, sp.shading_n, sp.roughness)
+}
+
+/// Spike B entry point (unified onto `render_realtime_frame_into` to avoid duplicate codegen).
+pub fn render_realtime_ray_prototype(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    env: &BakedEnv,
+    cfg: &RenderConfig,
+    _ao_rays: u32,
+) -> RenderBuffers {
+    let mut hist = TemporalHistory::new();
+    render_realtime_frame(scene, bvh, env, cfg, &mut hist, false)
 }

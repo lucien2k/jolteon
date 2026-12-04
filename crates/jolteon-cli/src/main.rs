@@ -397,6 +397,39 @@ fn cmd_render(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Constant-memory (<32 MB) tiled streaming PNG path for >2MP CPU renders (e.g. 4K)
+    if backend == BackendPref::Cpu
+        && out_png.is_some()
+        && out_exr.is_none()
+        && sheet_kind.is_none()
+        && (session.config.width as u64 * session.config.height as u64) > 2_000_000
+    {
+        let p = out_png.as_ref().unwrap();
+        let bvh = jolteon_bvh::SceneBvh::build(
+            &session.scene,
+            session.config.include_collision_hulls,
+            session.config.lod_level,
+        );
+        let env = jolteon_cpu::env::BakedEnv::build(&session.scene.env);
+        let file = match std::fs::File::create(p) {
+            Ok(f) => f,
+            Err(e) => { eprintln!("ERR: create '{p}': {e}"); return ExitCode::from(1); }
+        };
+        let writer = std::io::BufWriter::with_capacity(65_536, file);
+        let (audit, summary) = match jolteon_cpu::render_scene_streaming_png(
+            &session.scene, &bvh, &env, &session.config, writer,
+        ) {
+            Ok(r) => r,
+            Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(1); }
+        };
+        print!("{summary}");
+        if cfg.strict && !audit.strict_pass {
+            let _ = std::fs::remove_file(p);
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let out = match dispatch_render_scene(&session.scene, &session.config, backend) {
         Ok(o) => o,
         Err(e) => {
@@ -473,6 +506,17 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         }
         s
     };
+
+    // Constant-memory (<32 MB) streaming PNG path for >2MP CPU eval scripts (e.g. 4K)
+    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && sheet_kind.is_none() {
+        let p = out_png.as_ref().unwrap();
+        let res = match session.eval_to_png_auto(&code, strict, Path::new(p)) {
+            Ok(r) => r,
+            Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(1); }
+        };
+        print!("{}", res.summary);
+        return if !res.ok && strict { ExitCode::from(1) } else { ExitCode::SUCCESS };
+    }
 
     let mut gpu_err: Option<String> = None;
     let res = session.eval_with(&code, strict, |scene, cfg, hist| {
