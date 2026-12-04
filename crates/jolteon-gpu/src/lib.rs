@@ -44,11 +44,57 @@ mod imp {
     const MSL_SOURCE: &str = include_str!("shaders.metal");
     const METAL_SR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_sr_kpcn.bin");
     const METAL_RR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_rr_kpcn.bin");
+    const METAL_RR_BANK_BYTES: usize = 1416;
+    const METAL_RR_V7_BYTES: usize = METAL_RR_BANK_BYTES * 5;
     const _: () = assert!(METAL_SR_WEIGHTS.len() == 552);
-    const _: () = assert!(METAL_RR_WEIGHTS.len() == 1416);
+    const _: () = assert!(
+        METAL_RR_WEIGHTS.len() == METAL_RR_BANK_BYTES || METAL_RR_WEIGHTS.len() == METAL_RR_V7_BYTES
+    );
     const SHARC_SLOTS: usize = 65536;
 
-    /// Initialized Apple Metal 3 compute device + HW-BVH, `MetalSR` v6 (552 B), and `MetalRR` v6 (1.4 KB + SHaRC) pipelines.
+    /// Promote a legacy 1,416 B v6 `KPCNWeights` bank into an exact-equivalent 7,080 B v7 5-bank table.
+    fn expand_v6_rr_weights_to_v7(v6: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; METAL_RR_V7_BYTES];
+        // Bank 0 (diffuse step=1): copy v6 bank and zero outputs 9..11 (W2 rows 9..12, B2[9..12])
+        out[..METAL_RR_BANK_BYTES].copy_from_slice(v6);
+        out[1248..1392].fill(0);
+        out[1410..1416].fill(0);
+        // Banks 1 & 2 (diffuse step=2, 4): exact v6 3x3 Gaussian logits in B2[0..9]
+        const F16_LN_0625: u16 = 0xC18C;
+        const F16_LN_125: u16 = 0xC029;
+        const F16_LN_25: u16 = 0xBD8C;
+        const GAUSS_B2: [u16; 9] = [
+            F16_LN_0625, F16_LN_125, F16_LN_0625,
+            F16_LN_125,  F16_LN_25,  F16_LN_125,
+            F16_LN_0625, F16_LN_125, F16_LN_0625,
+        ];
+        for bank in [1usize, 2usize] {
+            let base = bank * METAL_RR_BANK_BYTES + 1392;
+            for (i, bits) in GAUSS_B2.iter().enumerate() {
+                let le = bits.to_le_bytes();
+                out[base + i * 2] = le[0];
+                out[base + i * 2 + 1] = le[1];
+            }
+        }
+        // Banks 3 & 4 (specular step=1, 2): exact v6 center=1.0, neighbors=0.5 logits in B2[0..9]
+        const F16_LN_50: u16 = 0xB98C;
+        const SPEC_B2: [u16; 9] = [
+            F16_LN_50, F16_LN_50, F16_LN_50,
+            F16_LN_50, 0x0000,    F16_LN_50,
+            F16_LN_50, F16_LN_50, F16_LN_50,
+        ];
+        for bank in [3usize, 4usize] {
+            let base = bank * METAL_RR_BANK_BYTES + 1392;
+            for (i, bits) in SPEC_B2.iter().enumerate() {
+                let le = bits.to_le_bytes();
+                out[base + i * 2] = le[0];
+                out[base + i * 2 + 1] = le[1];
+            }
+        }
+        out
+    }
+
+    /// Initialized Apple Metal 3 compute device + HW-BVH, `MetalSR` v6 (552 B), and `MetalRR` v7 (7,080 B 5-bank KPCN + SHaRC) pipelines.
     pub struct GpuContext {
         device: MetalDevice,
         queue: MetalCommandQueue,
@@ -71,6 +117,51 @@ mod imp {
 
     impl GpuContext {
         pub fn new() -> Result<Self, String> {
+            let sr_env = std::env::var("JOLTEON_SR_WEIGHTS")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|p| std::fs::read(&p).map_err(|e| format!("read JOLTEON_SR_WEIGHTS '{p}': {e}")))
+                .transpose()?;
+            let rr_env = std::env::var("JOLTEON_RR_WEIGHTS")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|p| std::fs::read(&p).map_err(|e| format!("read JOLTEON_RR_WEIGHTS '{p}': {e}")))
+                .transpose()?;
+            Self::new_with_weights(sr_env.as_deref(), rr_env.as_deref())
+        }
+
+        pub fn new_with_weights(
+            sr_override: Option<&[u8]>,
+            rr_override: Option<&[u8]>,
+        ) -> Result<Self, String> {
+            let sr_bytes = match sr_override {
+                Some(b) => {
+                    if b.len() != METAL_SR_WEIGHTS.len() {
+                        return Err(format!(
+                            "MetalSR weights must be {} bytes, got {} bytes",
+                            METAL_SR_WEIGHTS.len(),
+                            b.len()
+                        ));
+                    }
+                    b
+                }
+                None => METAL_SR_WEIGHTS,
+            };
+            let rr_raw = rr_override.unwrap_or(METAL_RR_WEIGHTS);
+            let rr_expanded: Vec<u8>;
+            let rr_bytes: &[u8] = match rr_raw.len() {
+                METAL_RR_V7_BYTES => rr_raw,
+                METAL_RR_BANK_BYTES => {
+                    rr_expanded = expand_v6_rr_weights_to_v7(rr_raw);
+                    &rr_expanded
+                }
+                other => {
+                    return Err(format!(
+                        "MetalRR weights must be {} bytes (v7) or {} bytes (v6), got {} bytes",
+                        METAL_RR_V7_BYTES, METAL_RR_BANK_BYTES, other
+                    ));
+                }
+            };
             let device = MetalDevice::system_default()?;
             if !device.supports_raytracing() {
                 return Err(format!("Metal device '{}' does not support Metal 3 hardware ray tracing", device.name()));
@@ -89,8 +180,8 @@ mod imp {
             let pso_rr_kpcn_diffuse = device.new_compute_pipeline(&lib, "kernel_rr_kpcn_diffuse")?;
             let pso_rr_spec_filter = device.new_compute_pipeline(&lib, "kernel_rr_spec_filter")?;
             let pso_rr_remod = device.new_compute_pipeline(&lib, "kernel_rr_remod")?;
-            let sr_weights = device.new_buffer_from_slice(METAL_SR_WEIGHTS)?;
-            let rr_weights = device.new_buffer_from_slice(METAL_RR_WEIGHTS)?;
+            let sr_weights = device.new_buffer_from_slice(sr_bytes)?;
+            let rr_weights = device.new_buffer_from_slice(rr_bytes)?;
             Ok(Self {
                 device,
                 queue,
@@ -391,8 +482,36 @@ mod imp {
                     MetalArg::Buffer(&rr_emit),
                 ];
 
+                let dump_aov_dir = std::env::var("JOLTEON_DUMP_AOV")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+
+                let dump_raw_aovs = |dir: &std::path::Path| -> Result<(), String> {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("create dump dir '{}': {e}", dir.display()))?;
+                    let write_buf = |name: &str, buf: &MetalBuffer, bytes: usize| -> Result<(), String> {
+                        std::fs::write(dir.join(name), buf.as_slice::<u8>(bytes))
+                            .map_err(|e| format!("write {name}: {e}"))
+                    };
+                    write_buf("pixel_out.f32", &out_buf, n * std::mem::size_of::<GpuPixelOut>())?;
+                    write_buf("rr_diff.f16", &rr_diff_a, n * 8)?;
+                    write_buf("rr_spec.f16", &rr_spec_a, n * 8)?;
+                    write_buf("rr_diff_alb.f16", &rr_diff_alb, n * 8)?;
+                    write_buf("rr_spec_alb.f16", &rr_spec_alb, n * 8)?;
+                    write_buf("rr_wpos.f32", &rr_wpos, n * 16)?;
+                    write_buf("rr_emit.f16", &rr_emit, n * 8)?;
+                    let meta = format!(
+                        "{{\"width\":{},\"height\":{},\"spp\":{},\"seed\":{},\"exposure_ev\":{},\"max_bounces\":{},\"denoise\":\"{:?}\"}}\n",
+                        cfg.width, cfg.height, cfg.spp, cfg.seed, cfg.exposure_ev, cfg.max_bounces, cfg.denoise
+                    );
+                    std::fs::write(dir.join("meta.json"), meta)
+                        .map_err(|e| format!("write meta.json: {e}"))?;
+                    Ok(())
+                };
+
                 if cfg.denoise != DenoiseMode::Off {
-                    // Run Path Trace + full 7-pass MetalRR v6 (SHaRC + 1,416 B KPCN 1->2->4 + Specular 1->2 + Remod) in ONE command buffer!
+                    // Run Path Trace + full 7-pass MetalRR v6 (SHaRC + 1,416 B KPCN 1->2->4 + Specular 1->2 + Remod)
                     let np1 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
                         dims: [cfg.width, cfg.height, cfg.width, cfg.height],
                         jit_flags: [0.0, 0.0, 1.0, 1.0], // reset=1 for single-still-frame (avoids concurrent SHaRC race)
@@ -437,14 +556,16 @@ mod imp {
                         MetalArg::Buffer(&rr_diff_b),
                         MetalArg::Buffer(&rr_diff_a),
                     ];
-                    let s1_args: [MetalArg<'_>; 4] = [
+                    let s1_args: [MetalArg<'_>; 5] = [
                         MetalArg::Buffer(&np1),
+                        MetalArg::Buffer(&ctx.rr_weights),
                         MetalArg::Buffer(&out_buf),
                         MetalArg::Buffer(&rr_spec_b),
                         MetalArg::Buffer(&rr_spec_a),
                     ];
-                    let s2_args: [MetalArg<'_>; 4] = [
+                    let s2_args: [MetalArg<'_>; 5] = [
                         MetalArg::Buffer(&np2),
+                        MetalArg::Buffer(&ctx.rr_weights),
                         MetalArg::Buffer(&out_buf),
                         MetalArg::Buffer(&rr_spec_a),
                         MetalArg::Buffer(&rr_spec_b),
@@ -458,22 +579,50 @@ mod imp {
                         MetalArg::Buffer(&rr_emit),
                         MetalArg::Buffer(&out_buf),
                     ];
+                    let fast_rem_args: [MetalArg<'_>; 7] = [
+                        MetalArg::Buffer(&np1),
+                        MetalArg::Buffer(&rr_diff_a),
+                        MetalArg::Buffer(&rr_spec_a),
+                        MetalArg::Buffer(&rr_diff_alb),
+                        MetalArg::Buffer(&rr_spec_alb),
+                        MetalArg::Buffer(&rr_emit),
+                        MetalArg::Buffer(&out_buf),
+                    ];
 
-                    if cfg.denoise == DenoiseMode::Fast3x3 {
+                    if let Some(ref dir) = dump_aov_dir {
+                        // Split dispatch only when dumping pre-denoise AOVs for Colab autoresearch training
+                        ctx.queue.dispatch_2d_args_sync(&ctx.pso_pathtrace, &pt_args, w, h)?;
+                        dump_raw_aovs(dir)?;
+                        if cfg.denoise == DenoiseMode::Fast3x3 {
+                            ctx.queue.dispatch_2d_chain_sync(&[
+                                (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
+                                (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
+                                (&ctx.pso_rr_spec_filter, &s1_args, w, h),
+                                (&ctx.pso_rr_remod, &fast_rem_args, w, h),
+                            ])?;
+                        } else {
+                            ctx.queue.dispatch_2d_chain_sync(&[
+                                (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
+                                (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
+                                (&ctx.pso_rr_kpcn_diffuse, &d2_args, w, h),
+                                (&ctx.pso_rr_kpcn_diffuse, &d4_args, w, h),
+                                (&ctx.pso_rr_spec_filter, &s1_args, w, h),
+                                (&ctx.pso_rr_spec_filter, &s2_args, w, h),
+                                (&ctx.pso_rr_remod, &rem_args, w, h),
+                            ])?;
+                        }
+                        std::fs::write(
+                            dir.join("gpu_denoised_pixel_out.f32"),
+                            out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>()),
+                        )
+                        .map_err(|e| format!("write gpu_denoised_pixel_out.f32: {e}"))?;
+                    } else if cfg.denoise == DenoiseMode::Fast3x3 {
                         ctx.queue.dispatch_2d_chain_sync(&[
                             (&ctx.pso_pathtrace, &pt_args, w, h),
                             (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
                             (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
                             (&ctx.pso_rr_spec_filter, &s1_args, w, h),
-                            (&ctx.pso_rr_remod, &[
-                                MetalArg::Buffer(&np1),
-                                MetalArg::Buffer(&rr_diff_a),
-                                MetalArg::Buffer(&rr_spec_a),
-                                MetalArg::Buffer(&rr_diff_alb),
-                                MetalArg::Buffer(&rr_spec_alb),
-                                MetalArg::Buffer(&rr_emit),
-                                MetalArg::Buffer(&out_buf),
-                            ], w, h),
+                            (&ctx.pso_rr_remod, &fast_rem_args, w, h),
                         ])?;
                     } else {
                         ctx.queue.dispatch_2d_chain_sync(&[
@@ -490,6 +639,9 @@ mod imp {
                     gpu_rr_applied = true;
                 } else {
                     ctx.queue.dispatch_2d_args_sync(&ctx.pso_pathtrace, &pt_args, w, h)?;
+                    if let Some(ref dir) = dump_aov_dir {
+                        dump_raw_aovs(dir)?;
+                    }
                 }
 
                 let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
@@ -881,6 +1033,9 @@ mod imp {
     pub struct GpuContext;
     impl GpuContext {
         pub fn new() -> Result<Self, String> {
+            Err("Metal GPU backend requires macOS (falling back to Tier 1 CPU)".into())
+        }
+        pub fn new_with_weights(_sr: Option<&[u8]>, _rr: Option<&[u8]>) -> Result<Self, String> {
             Err("Metal GPU backend requires macOS (falling back to Tier 1 CPU)".into())
         }
         pub fn device_name(&self) -> &str { "none" }

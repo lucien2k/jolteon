@@ -136,7 +136,10 @@ Render options:
   --strict | --no-strict   Enforce 9-invariant mathematical render oracle (default: strict)
   --out path.png           Write PNG render
   --exr path.exr           Write linear multi-AOV + Cryptomatte OpenEXR 2.0
-  --sheet turn6|4view      Write 1-call contact sheet PNG to --out"#
+  --sheet turn6|4view      Write 1-call contact sheet PNG to --out
+  --dump-aov DIR           Dump raw GPU pre-denoise/post-denoise AOV tensors for autoresearch
+  --rr-weights FILE        Override embedded 1,416 B MetalRR KPCN fp16 weights at runtime
+  --sr-weights FILE        Override embedded 552 B MetalSR controller fp16 weights at runtime"#
     );
 }
 
@@ -215,6 +218,9 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
+            "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
+            "--rr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_RR_WEIGHTS", &args[i]); }
+            "--sr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_SR_WEIGHTS", &args[i]); }
             "--lod" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.lod_level = v; } }
             "--seed" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.seed = v; } }
             "--eval-blender" => eval_blender = true,
@@ -485,6 +491,9 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
+            "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
+            "--rr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_RR_WEIGHTS", &args[i]); }
+            "--sr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_SR_WEIGHTS", &args[i]); }
             other if !other.starts_with('-') => script_path = Some(other.to_string()),
             _ => {}
         }
