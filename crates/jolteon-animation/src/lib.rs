@@ -8,6 +8,12 @@ mod measure;
 mod model;
 mod playback;
 mod tangent;
+#[cfg(feature = "uv")]
+mod uv;
+#[cfg(feature = "uv")]
+mod uv_edit;
+#[cfg(feature = "uv")]
+mod uv_layout;
 use files::{open_root, publish, Dir, ResourceDir};
 use glam::{Mat4, Vec3};
 use model::*;
@@ -121,7 +127,27 @@ fn posed(asset: &Asset, name: &str, clip: &str, time: f32, wrap: bool) -> Result
     })
 }
 
+#[cfg(feature = "uv")]
+pub const UV_USAGE: &str =
+    "jolteon uv [--input-root DIR] [--output-root DIR] [--overwrite] COMMAND ARGS
+  import SOURCE.glb OUT.json
+  inspect SOURCE.json
+  edit SOURCE.json MESH OPERATIONS.json OUT.json
+  checker SOURCE.json MESH CHANNEL OUT.png
+  layout SOURCE.json MESH CHANNEL RESOLUTION OUT.png
+  lightmap SOURCE.json MESH CHANNEL RESOLUTION MARGIN
+  export SOURCE.json OUT.glb";
+
+#[cfg(feature = "uv")]
+pub fn run_uv(args: &[String]) -> Result<Value> {
+    dispatch(args, true)
+}
+
 pub fn run(args: &[String]) -> Result<Value> {
+    dispatch(args, false)
+}
+
+fn dispatch(args: &[String], uv_only: bool) -> Result<Value> {
     let mut args = args.iter().map(String::as_str).peekable();
     let (mut input, mut output, mut overwrite) = (".", ".", false);
     while let Some(&arg) = args.peek() {
@@ -152,6 +178,53 @@ pub fn run(args: &[String]) -> Result<Value> {
     };
     let args: Vec<_> = args.collect();
     let mut warnings = vec![];
+    #[cfg(feature = "uv")]
+    if uv_only && !matches!(args.first(), Some(&"import" | &"inspect")) {
+        let report = match args.as_slice() {
+            ["edit", src, name, ops, out] => {
+                let mut a = source(&input, src)?;
+                let ops = serde_json::from_slice(&read(&input, ops)?).map_err(|e| e.to_string())?;
+                uv_edit::apply(&mut a, name, ops)?;
+                save(out, &a)?;
+                info(&a)
+            }
+            ["lightmap", src, name, ch, res, margin] => {
+                let a = source(&input, src)?;
+                let issues =
+                    uv::lightmap(mesh(&a, name)?, number(ch)?, number(res)?, number(margin)?)?;
+                json!({"valid":issues.is_empty(),"issues":issues})
+            }
+            ["checker", src, name, ch, out] => {
+                let a = source(&input, src)?;
+                let png = uv_layout::checker(
+                    &a,
+                    name,
+                    number(ch)?,
+                    &folder(&input, src)?,
+                    &mut warnings,
+                )?;
+                write(out, &png)?;
+                info(&a)
+            }
+            ["layout", src, name, ch, res, out] => {
+                let a = source(&input, src)?;
+                write(
+                    out,
+                    &uv_layout::layout(mesh(&a, name)?, number(ch)?, number(res)?)?,
+                )?;
+                info(&a)
+            }
+            ["export", src, out] => {
+                let a = source(&input, src)?;
+                write(out, &glb::export(&a, &folder(&input, src)?, &mut warnings)?)?;
+                info(&a)
+            }
+            _ => return Err(UV_USAGE.into()),
+        };
+        return Ok(json!({"asset":report,"warnings":warnings}));
+    }
+    #[cfg(not(feature = "uv"))]
+    debug_assert!(!uv_only);
     let result = match args.as_slice() {
         ["compare", src, mesh, before, after, options, out] => {
             let a = source(&input, src)?;
@@ -277,5 +350,82 @@ mod tests {
         assert_eq!(reader.info().animation_control.unwrap().num_frames, 4);
         assert!(invoke(&args).is_err());
         assert_eq!(fs::read(temp.path().join("ab.png")).unwrap(), image);
+    }
+
+    #[cfg(feature = "uv")]
+    #[test]
+    fn second_uv_set_packs_and_survives_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        fs::write(
+            path.join("panels.json"),
+            include_bytes!("../../../examples/uv/panels.json"),
+        )
+        .unwrap();
+        fs::write(
+            path.join("ops.json"),
+            include_bytes!("../../../examples/uv/lightmap.json"),
+        )
+        .unwrap();
+        let invoke = |args: &[&str]| {
+            let dir = path.to_str().unwrap();
+            run_uv(
+                &["--input-root", dir, "--output-root", dir]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let report = |file, name, channel| {
+            invoke(&["lightmap", file, name, channel, "256", "4"]).unwrap()["asset"].clone()
+        };
+        assert!(report("panels.json", "Panels", "0")["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("overlap")));
+        invoke(&["edit", "panels.json", "Panels", "ops.json", "packed.json"]).unwrap();
+        assert_eq!(report("packed.json", "Panels", "1")["valid"], true);
+        assert_eq!(
+            report("packed.json", "Panels", "0"),
+            report("panels.json", "Panels", "0")
+        );
+        let panels =
+            |file| serde_json::from_slice::<Asset>(&fs::read(path.join(file)).unwrap()).unwrap();
+        for (name, face) in panels("panels.json").meshes[0].faces.iter() {
+            assert_eq!(
+                face.uv[0],
+                panels("packed.json").meshes[0].faces[name].uv[0]
+            );
+        }
+        invoke(&["export", "packed.json", "packed.glb"]).unwrap();
+        let imported = invoke(&["import", "packed.glb", "roundtrip.json"]).unwrap();
+        assert_eq!(imported["asset"]["meshes"][0]["uv_channels"], 2);
+        let mesh = imported["asset"]["meshes"][0]["name"].as_str().unwrap();
+        assert_eq!(report("roundtrip.json", mesh, "1")["valid"], true);
+        invoke(&["layout", "packed.json", "Panels", "1", "64", "layout.png"]).unwrap();
+        invoke(&["checker", "packed.json", "Panels", "1", "checker.png"]).unwrap();
+        for file in ["layout.png", "checker.png"] {
+            assert_eq!(
+                &fs::read(path.join(file)).unwrap()[..8],
+                b"\x89PNG\r\n\x1a\n"
+            );
+        }
+        assert!(invoke(&["layout", "packed.json", "Panels", "8", "64", "bad.png"]).is_err());
+        assert!(!path.join("bad.png").exists());
+        fs::write(path.join("unwrap.json"),r#"[{"op":"seam","edge":[0,1],"marked":true},{"op":"unwrap","channel":0,"faces":["left"]}]"#).unwrap();
+        invoke(&[
+            "edit",
+            "panels.json",
+            "Panels",
+            "unwrap.json",
+            "unwrapped.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            panels("unwrapped.json").meshes[0].faces["right"].uv,
+            panels("panels.json").meshes[0].faces["right"].uv
+        );
     }
 }

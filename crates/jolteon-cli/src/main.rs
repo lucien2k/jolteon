@@ -81,6 +81,17 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        #[cfg(all(feature = "uv", not(target_arch = "wasm32")))]
+        "uv" => {
+            if matches!(args.get(1).map(String::as_str), None | Some("-h" | "--help")) {
+                println!("{}", jolteon_animation::UV_USAGE);
+                return ExitCode::SUCCESS;
+            }
+            match jolteon_animation::run_uv(&args[1..]) {
+                Ok(report) => { println!("{report}"); ExitCode::SUCCESS }
+                Err(error) => { eprintln!("{error}"); ExitCode::from(2) }
+            }
+        }
         #[cfg(all(feature = "animation", not(target_arch = "wasm32")))]
         "animation" => {
             if matches!(args.get(1).map(String::as_str), None | Some("-h" | "--help")) {
@@ -111,6 +122,8 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
+    #[cfg(all(feature = "uv", not(target_arch = "wasm32")))]
+    println!("UV commands: jolteon uv --help");
     #[cfg(all(feature = "animation", not(target_arch = "wasm32")))]
     println!("Animation commands: jolteon animation --help");
     println!(
