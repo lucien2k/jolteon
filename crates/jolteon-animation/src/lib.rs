@@ -8,6 +8,7 @@ mod import;
 mod measure;
 mod model;
 mod playback;
+mod retarget;
 mod tangent;
 use files::{open_root, publish, Dir, ResourceDir};
 use glam::{Mat4, Vec3};
@@ -23,6 +24,7 @@ pub const USAGE: &str =
   inspect SOURCE.json
   sample SOURCE.json CLIP REQUEST.json
   compare SOURCE.json MESH BEFORE AFTER OPTIONS.json OUT.png|OUT.mp4
+  retarget SOURCE.json CLIP TARGET.json MAP.json NEW_CLIP FPS OUT.json
   playback SOURCE.json MESH CLIP FPS [VIEW SIZE] OUT.png";
 fn mesh<'a>(asset: &'a Asset, name: &str) -> Result<&'a Mesh> {
     asset
@@ -179,6 +181,22 @@ pub fn run(args: &[String]) -> Result<Value> {
                 &options,
                 true
             )?)
+        }
+        ["retarget", src, clip, dst, mapping, name, fps, out] => {
+            let a = source(&input, src)?;
+            let mut target = source(&input, dst)?;
+            let map = serde_json::from_slice(&read(&input, mapping)?).map_err(|e| e.to_string())?;
+            retarget::transfer(
+                &a,
+                clip,
+                &mut target,
+                map,
+                name,
+                number(fps)?,
+                &mut warnings,
+            )?;
+            save(out, &target)?;
+            info(&target)
         }
         ["playback", src, mesh, clip, fps, options @ .., out] => {
             let a = source(&input, src)?;

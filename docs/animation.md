@@ -37,3 +37,20 @@ target/release/jolteon animation export edited.json edited.glb
 ```
 
 The time must match an existing key. For cubic curves you can also change the incoming and outgoing tangent of that component. Rotation components must still form a unit quaternion. If an operation fails, the command reports an error before publishing the document. The GLB export contains the supported mesh, material, joint and animation data from the imported document. Check original import warnings before exchanging the result.
+
+## Transfer motion to a different rig
+
+The blue pennant’s tip moves 40 cm sideways at half a second. The taller pennant has different joint names and a tip 1.5 m above the base. Its mapping sends `base` to `mast` and `tip` to `flag`, with a translation scale of 0.5. The destination flag starts at 1.5 m and sways 20 cm.
+
+```sh
+target/release/jolteon animation retarget examples/animation/pennant.json sway examples/animation/retarget/tall-pennant.json examples/animation/retarget/map.json wind 24 tall.json
+target/release/jolteon animation sample tall.json wind examples/animation/retarget/sample.json
+target/release/jolteon animation playback tall.json TallPennant wind 24 front 256 wind.png
+target/release/jolteon animation export tall.json wind.glb
+```
+
+![Rest and half-second poses on the source and destination pennants](retarget-pennant.jpg)
+
+Each entry in `joints` maps a source name to a unique destination name. Optional `alignment` is a unit quaternion in XYZW order that rotates source motion into the destination’s axes. Optional `translation_scale` scales translation offsets, with 1 as the default. Rotations transfer relative to each joint’s model-space rest orientation. Unmapped destination joints keep their local rest transforms and follow their parents.
+
+The command bakes a new named clip at the requested frame rate, includes the source key times and carries over the loop setting. It reports animated source joints omitted from the mapping. For a walk, sample the destination foot positions to check ground contact. Foot placement corrections require a separate editing pass.
