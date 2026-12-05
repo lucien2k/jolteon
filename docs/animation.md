@@ -26,6 +26,20 @@ The panels below show how a shared camera makes a change in reach visible on a c
 
 ![The original pickup stops above the ground. In the revised pose the character crouches and reaches down to the boot.](animation-comparison.jpg)
 
+## Match the joint order of another export
+
+In the mobile example, the left card lifts 30 cm. Its joint is number 1 in the source and number 2 in the template. To keep the lift attached to the left card, `reuse-rig` moves the joint references in the weights, inverse bind matrices and animation tracks together.
+
+```sh
+target/release/jolteon animation reuse-rig examples/animation/rig-order/mobile.json examples/animation/rig-order/template.json ordered.json
+target/release/jolteon animation sample ordered.json lift examples/animation/rig-order/sample.json
+target/release/jolteon animation export ordered.json mobile.glb
+```
+
+![At half a second the same card rises in both joint orders](rig-order.jpg)
+
+Use a template with the same joint names, parents and local rest transforms. The command checks compatibility before writing the output. The output uses the source geometry, materials and clips, with the skeleton in template order.
+
 ## Change one key on a copy
 
 This edit duplicates `sway` and moves the tip’s middle X key from 0.40 m to 0.10 m. It preserves the original clip, the other two translation components, and the loop setting.

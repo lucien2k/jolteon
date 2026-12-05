@@ -277,6 +277,54 @@ impl Asset {
         }
         Ok(())
     }
+    /// Use a compatible skeleton's joint order. Every numeric joint reference moves together.
+    pub fn reuse_rig(&mut self, template: &Asset) -> Result<()> {
+        if self.bones.is_empty() || self.bones.len() != template.bones.len() {
+            return Err("rigs need the same nonempty joint set".into());
+        }
+        let indices: BTreeMap<_, _> = template
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.as_str(), i))
+            .collect();
+        let mut mapping = Vec::with_capacity(self.bones.len());
+        for bone in &self.bones {
+            let &i = indices
+                .get(bone.name.as_str())
+                .ok_or_else(|| format!("template missing joint '{}'", bone.name))?;
+            let other = &template.bones[i];
+            if bone.parent.map(|p| &self.bones[p].name)
+                != other.parent.map(|p| &template.bones[p].name)
+                || !bone.scale.abs_diff_eq(other.scale, 1e-5)
+                || !bone.translation.abs_diff_eq(other.translation, 1e-5)
+                || !Mat4::from_quat(bone.rotation)
+                    .abs_diff_eq(Mat4::from_quat(other.rotation), 1e-5)
+            {
+                return Err(format!(
+                    "incompatible parent or rest transform for '{}'",
+                    bone.name
+                ));
+            }
+            mapping.push(i);
+        }
+        for m in &mut self.meshes {
+            for weights in &mut m.weights {
+                *weights = weights.iter().map(|(&i, &v)| (mapping[i], v)).collect();
+            }
+            if !m.inverse_binds.is_empty() {
+                let original = m.inverse_binds.clone();
+                for (i, &new) in mapping.iter().enumerate() {
+                    m.inverse_binds[new] = original[i];
+                }
+            }
+        }
+        for track in self.clips.values_mut().flatten() {
+            track.bone = mapping[track.bone];
+        }
+        self.bones = template.bones.clone();
+        self.validate()
+    }
     pub fn bind_matrices(&self) -> Vec<Mat4> {
         world_matrices(&self.bones)
     }

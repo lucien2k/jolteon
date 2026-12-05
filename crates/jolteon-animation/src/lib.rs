@@ -19,6 +19,7 @@ pub const USAGE: &str =
     "jolteon animation [--input-root DIR] [--output-root DIR] [--overwrite] COMMAND ARGS
   import SOURCE.glb OUT.json
   edit SOURCE.json OPERATIONS.json OUT.json
+  reuse-rig SOURCE.json TEMPLATE.json OUT.json
   export SOURCE.json OUT.glb
   inspect SOURCE.json
   sample SOURCE.json CLIP REQUEST.json
@@ -220,6 +221,12 @@ pub fn run(args: &[String]) -> Result<Value> {
             let changes = edit::apply(&mut asset, ops)?;
             save(out, &asset)?;
             json!({"clips": asset.clips.keys().collect::<Vec<_>>(), "changes": changes})
+        }
+        ["reuse-rig", src, template, out] => {
+            let mut a = source(&input, src)?;
+            a.reuse_rig(&source(&input, template)?)?;
+            save(out, &a)?;
+            info(&a)
         }
         ["export", src, out] => {
             let asset = source(&input, src)?;
