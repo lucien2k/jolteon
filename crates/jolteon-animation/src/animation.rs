@@ -90,7 +90,67 @@ pub struct Curve {
     pub keys: Vec<Point>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentKey {
+    pub time: f32,
+    pub value: f32,
+    pub incoming: Option<f32>,
+    pub outgoing: Option<f32>,
+}
 impl Curve {
+    pub fn patch_component(
+        &mut self,
+        path: Property,
+        axis: Axis,
+        patch: Vec<ComponentKey>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let axis = axis.index();
+        if axis >= path.width() || patch.is_empty() {
+            return Err("invalid axis or empty key patch".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut changes = Vec::new();
+        for point in patch {
+            if !point.time.is_finite() {
+                return Err("patch time must be finite".into());
+            }
+            let index = self
+                .keys
+                .binary_search_by(|k| k.time.partial_cmp(&point.time).expect("finite key times"))
+                .map_err(|_| format!("no key at {}", point.time))?;
+            if !seen.insert(index) {
+                return Err(format!("duplicate patch time {}", point.time));
+            }
+            let key = &mut self.keys[index];
+            let scalar = |k: &Point| {
+                (
+                    k.value[axis],
+                    k.incoming.get(axis).copied(),
+                    k.outgoing.get(axis).copied(),
+                )
+            };
+            let before = scalar(key);
+            key.value[axis] = point.value;
+            for (tangent, update) in [
+                (&mut key.incoming, point.incoming),
+                (&mut key.outgoing, point.outgoing),
+            ] {
+                if let Some(x) = update {
+                    *tangent
+                        .get_mut(axis)
+                        .ok_or("tangent edits require a cubic curve")? = x;
+                }
+            }
+            let after = scalar(key);
+            if before != after {
+                changes.push(serde_json::json!({"time":key.time,"before":{"value":before.0,"incoming":before.1,"outgoing":before.2},"after":{"value":after.0,"incoming":after.1,"outgoing":after.2}}));
+            }
+        }
+        self.validate(path)?;
+        Ok(changes)
+    }
+
     pub fn validate(&self, path: Property) -> Result<()> {
         if self.keys.is_empty() || self.keys.windows(2).any(|p| p[0].time >= p[1].time) {
             return Err("channel needs strictly increasing key times".into());

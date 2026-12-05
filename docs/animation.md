@@ -25,3 +25,15 @@ The native encoder writes animated PNG. An `.mp4` comparison uses FFmpeg with li
 The panels below show how a shared camera makes a change in reach visible on a character.
 
 ![The original pickup stops above the ground. In the revised pose the character crouches and reaches down to the boot.](animation-comparison.jpg)
+
+## Change one key on a copy
+
+This edit duplicates `sway` and moves the tip’s middle X key from 0.40 m to 0.10 m. It preserves the original clip, the other two translation components, and the loop setting.
+
+```sh
+target/release/jolteon animation edit examples/animation/pennant.json examples/animation/edit.json edited.json
+target/release/jolteon animation compare edited.json Pennant sway sway-small examples/animation/compare.json edit-review.png
+target/release/jolteon animation export edited.json edited.glb
+```
+
+The time must match an existing key. For cubic curves you can also change the incoming and outgoing tangent of that component. Rotation components must still form a unit quaternion. If an operation fails, the command reports an error before publishing the document. The GLB export contains the supported mesh, material, joint and animation data from the imported document. Check original import warnings before exchanging the result.

@@ -1,6 +1,7 @@
 //! Optional native animation import, sampling and synchronized visual comparisons.
 mod animation;
 mod compare;
+mod edit;
 mod files;
 mod glb;
 mod import;
@@ -17,6 +18,8 @@ use std::path::Path;
 pub const USAGE: &str =
     "jolteon animation [--input-root DIR] [--output-root DIR] [--overwrite] COMMAND ARGS
   import SOURCE.glb OUT.json
+  edit SOURCE.json OPERATIONS.json OUT.json
+  export SOURCE.json OUT.glb
   inspect SOURCE.json
   sample SOURCE.json CLIP REQUEST.json
   compare SOURCE.json MESH BEFORE AFTER OPTIONS.json OUT.png|OUT.mp4
@@ -210,6 +213,22 @@ pub fn run(args: &[String]) -> Result<Value> {
             save(out, &a)?;
             info(&a)
         }
+        ["edit", src, operations, out] => {
+            let mut asset = source(&input, src)?;
+            let ops =
+                serde_json::from_slice(&read(&input, operations)?).map_err(|e| e.to_string())?;
+            let changes = edit::apply(&mut asset, ops)?;
+            save(out, &asset)?;
+            json!({"clips": asset.clips.keys().collect::<Vec<_>>(), "changes": changes})
+        }
+        ["export", src, out] => {
+            let asset = source(&input, src)?;
+            write(
+                out,
+                &glb::export(&asset, &folder(&input, src)?, &mut warnings)?,
+            )?;
+            info(&asset)
+        }
         ["inspect", src] => info(&source(&input, src)?),
         _ => return Err(USAGE.into()),
     };
@@ -277,5 +296,59 @@ mod tests {
         assert_eq!(reader.info().animation_control.unwrap().num_frames, 4);
         assert!(invoke(&args).is_err());
         assert_eq!(fs::read(temp.path().join("ab.png")).unwrap(), image);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn named_edits_preserve_other_keys_and_publish_only_on_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let root = path.to_str().unwrap();
+        fs::write(
+            path.join("input.json"),
+            include_bytes!("../../../examples/animation/pennant.json"),
+        )
+        .unwrap();
+        fs::write(
+            path.join("ops.json"),
+            include_bytes!("../../../examples/animation/edit.json"),
+        )
+        .unwrap();
+        let invoke = |args: &[&str]| {
+            run(&["--input-root", root, "--output-root", root]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>())
+        };
+        invoke(&["edit", "input.json", "ops.json", "edited.json"]).unwrap();
+        let output: Value =
+            serde_json::from_slice(&fs::read(path.join("edited.json")).unwrap()).unwrap();
+        let clips = &output["clips"];
+        assert_eq!(clips["sway-small"], clips["gentle"]);
+        assert_ne!(clips["sway-small"], clips["sway"]);
+        assert!(output["looping"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("sway-small")));
+        invoke(&["export", "edited.json", "edited.glb"]).unwrap();
+        invoke(&["import", "edited.glb", "roundtrip.json"]).unwrap();
+        fs::write(path.join("sample.json"), br#"{"fps":2,"joints":["tip"]}"#).unwrap();
+        let report = invoke(&["sample", "roundtrip.json", "sway-small", "sample.json"]).unwrap();
+        let x = report["asset"]["frames"][1]["positions"][0][0]
+            .as_f64()
+            .unwrap();
+        assert!((x - 0.1).abs() < 1e-6);
+        let invalid = include_str!("../../../examples/animation/edit.json").replace("0.5", "0.25");
+        fs::write(path.join("ops.json"), invalid).unwrap();
+        assert!(invoke(&["edit", "input.json", "ops.json", "bad.json"])
+            .unwrap_err()
+            .contains("no key"));
+        assert!(!path.join("bad.json").exists());
     }
 }
