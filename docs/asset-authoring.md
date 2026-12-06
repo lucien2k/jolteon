@@ -29,7 +29,7 @@ cd "$job_dir"
 
 Expected visual triangle counts are 4, 3 and 2. The separate box has 12 triangles. The editable source retains the two quads until simplification, stable face names, pivot and material slots. UV0 and UV1 retain different corner coordinates. Bark uses colour on UV0 and occlusion on UV1. The two-sided Leaves slot uses alpha masking. The FBX report identifies slots whose texture bindings travel in the GLB. [Example source and jobs](../examples/authoring)
 
-See [mesh selection, modeling, curves and collision](mesh-authoring.md) for whole-mesh edit jobs.
+See [mesh selection, modeling, curves and collision](mesh-authoring.md) for whole-mesh edit jobs. See [editable mesh attributes and exchange](asset-attributes.md) for morph targets, socket attachments, vertex colors and native file conversion.
 
 ## Available operations
 

@@ -443,23 +443,13 @@ pub fn run_scoped(
                 Path::new(src).extension().and_then(|v|v.to_str()).unwrap_or(""),
                 &mut warnings,
             )?;
-            if Path::new(src).extension().is_some_and(|e|e.eq_ignore_ascii_case("fbx")) {
-                use base64::{Engine,engine::general_purpose::STANDARD};
-                for (key,b64) in &a.images {
-                    if !key.starts_with("fbx_media_"){continue;}
-                    let data=STANDARD.decode(b64).map_err(|e|e.to_string())?;
-                    let digest=data.iter().fold(14695981039346656037u64,|h,b|(h^u64::from(*b)).wrapping_mul(1099511628211));
-                    let suffix=Path::new(key).extension().and_then(|v|v.to_str()).unwrap_or("bin");
-                    let file=Path::new(out).with_file_name(format!("media_{digest:016x}.{suffix}"));
-                    match publish(output,&file,&data,false) {
-                        Ok(())=>{},
-                        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists && output.read(&file).is_ok_and(|v|v==data)=>{},
-                        Err(e)=>return Err(format!("{}: {e}",file.display())),
-                    }
-                    warnings.push(json!({"code":"extracted_embedded_media","binding":key,"output":file}));
-                }
-            }
+            let media = if Path::new(src).extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx")) {
+                exchange::embedded_media(&a, output, Path::new(out))?
+            } else {
+                Vec::new()
+            };
             save(out, &a)?;
+            exchange::publish_media(media, output, &mut warnings);
             info(&a)
         }
         ["inspect", src] => info(&source(input, src)?),
@@ -724,7 +714,8 @@ pub fn run_scoped(
                 subject.meshes.iter_mut().find(|m|m.name==*body_mesh).unwrap().faces.retain(|id,_|ids.contains_key(id));
                 pieces.push(mounted);
             }
-            let report = wear::coverage(&subject, body_mesh, &pieces, &spec)?;
+            let mut report = wear::coverage(&subject, body_mesh, &pieces, &spec)?;
+            report["tool"] = version();
             write(out, &serde_json::to_vec(&report).map_err(|e| e.to_string())?)?;
             json!(report["poses"])
         }

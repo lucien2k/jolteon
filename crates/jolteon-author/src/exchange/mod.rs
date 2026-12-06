@@ -293,3 +293,76 @@ fn preview_glb(scene: &jolteon_ir::Scene) -> Result<Vec<u8>> {
     }
     encode(&doc, buf.bytes)
 }
+
+pub(crate) struct Media {
+    file: std::path::PathBuf,
+    binding: String,
+    data: Vec<u8>,
+}
+
+pub(crate) fn embedded_media(
+    asset: &Asset,
+    output: &jolteon_io::Dir,
+    destination: &std::path::Path,
+) -> Result<Vec<Media>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut result = Vec::new();
+    for (key, b64) in asset
+        .images
+        .iter()
+        .filter(|(key, _)| key.starts_with("fbx_media_"))
+    {
+        let data = STANDARD.decode(b64).map_err(|e| e.to_string())?;
+        let digest = data.iter().fold(14695981039346656037u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(1099511628211)
+        });
+        let suffix = std::path::Path::new(key)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin");
+        let file = destination.with_file_name(format!("media_{digest:016x}.{suffix}"));
+        if file == destination {
+            return Err("embedded sidecar conflicts with the source destination".into());
+        }
+        match output.symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() && output.read(&file).is_ok_and(|bytes| bytes == data) => {}
+            Ok(_) => {
+                return Err(format!(
+                    "conflicting embedded media output: {}",
+                    file.display()
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+        result.push(Media {
+            file,
+            binding: key.clone(),
+            data,
+        });
+    }
+    Ok(result)
+}
+
+pub(crate) fn publish_media(
+    media: Vec<Media>,
+    output: &jolteon_io::Dir,
+    warnings: &mut Vec<Value>,
+) {
+    for m in media {
+        // The editable file already contains every byte. A failed optional extraction
+        // must not turn a successfully published document into a failed import.
+        match jolteon_io::publish(output, &m.file, &m.data, false) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && output.read(&m.file).is_ok_and(|v| v == m.data) => {}
+            Err(e) => {
+                warnings.push(json!({"code":"embedded_media_extraction_failed","binding":m.binding,"output":m.file,"error":e.to_string()}));
+                continue;
+            }
+        }
+        warnings
+            .push(json!({"code":"extracted_embedded_media","binding":m.binding,"output":m.file}));
+    }
+}

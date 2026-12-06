@@ -439,3 +439,38 @@ fn pack_scalars(
         false,
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_data_addresses_are_resolved_per_id_block() {
+        let pointer = 420u64.to_le_bytes();
+        let block = |code, old_ptr, data| BBlock {
+            code,
+            sdna_nr: 0,
+            old_ptr,
+            nr: 1,
+            data,
+        };
+        let blocks = [
+            block(*b"ME\0\0", 1, b"mesh 1"),
+            block(*b"DATA", 420, b"positions 1"),
+            block(*b"ME\0\0", 2, b"mesh 2"),
+            block(*b"DATA", 420, b"positions 2"),
+        ];
+        let dna = SdnaCatalog {
+            structs: Vec::new(),
+        };
+        let file = FileData::new(&dna, &blocks, 8);
+        assert_eq!(
+            file.link(&blocks[0], &pointer).unwrap().data,
+            b"positions 1"
+        );
+        assert_eq!(
+            file.link(&blocks[2], &pointer).unwrap().data,
+            b"positions 2"
+        );
+    }
+}
