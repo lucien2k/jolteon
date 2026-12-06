@@ -81,6 +81,16 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "asset" => {
+            if matches!(args.get(1).map(String::as_str), None | Some("--help" | "-h")) {
+                println!("{}", jolteon_author::USAGE);
+                return ExitCode::SUCCESS;
+            }
+            match jolteon_author::run(&args[1..]) {
+                Ok(report) => { println!("{report}"); ExitCode::SUCCESS }
+                Err(error) => { eprintln!("{}", serde_json::json!({"error":error})); ExitCode::from(2) }
+            }
+        }
         "spec" => {
             if args.iter().any(|a| a == "--gbnf") {
                 println!("{}", gbnf_grammar());
@@ -103,6 +113,7 @@ fn print_usage() {
     println!(
         r#"jolteon v0.1.0 — Headless pure-Rust/WASM EEVEE-Lite + Cycles-Lite renderer
 Usage:
+  jolteon asset --help
   jolteon spec [--gbnf]
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
   jolteon eval [script.jolt] [options]
@@ -608,38 +619,56 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
 fn eval_blend_cached(blend_path: &Path) -> Result<PathBuf, String> {
     let raw = std::fs::read(blend_path).map_err(|e| format!("read blend: {e}"))?;
     let mut salted = Vec::with_capacity(raw.len() + 16);
-    salted.extend_from_slice(b"jolteon_eval_v2:");
+    salted.extend_from_slice(b"jolteon_eval_v3:");
     salted.extend_from_slice(&raw);
     let hash = fnv1a_64(&salted);
     let cache_dir = PathBuf::from(".jolteon_cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
     let cached_glb = cache_dir.join(format!("{hash:016x}.glb"));
-    if cached_glb.exists() {
-        return Ok(cached_glb);
+    if std::fs::symlink_metadata(&cache_dir).map_err(|e| e.to_string())?.is_symlink() {
+        return Err("expected a cache directory, found a symlink".into());
+    }
+    match std::fs::symlink_metadata(&cached_glb) {
+        Ok(m) if m.is_file() => return Ok(cached_glb),
+        Ok(_) => return Err("expected a regular cached GLB".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
 
     let blender_bin = find_blender_binary().ok_or(
         "Blender executable not found (checked PATH and /Applications/Blender.app)",
     )?;
-    let out_str = cached_glb.to_string_lossy().replace('\\', "/");
-    // Export ONLY visible & renderable objects plus the active scene camera & lights (skips hidden asset libraries!)
-    let py = format!(
-        "import bpy; sc=bpy.context.scene; active_cam=sc.camera; \
-[o.hide_set(True) for o in sc.objects if o.type=='CAMERA' and o!=active_cam]; \
-bpy.ops.export_scene.gltf(filepath='{out_str}', export_format='GLB', use_visible=True, use_renderable=True, export_apply=True, export_cameras=True, export_lights=True)"
-    );
+    let temp = tempfile::tempdir_in(&cache_dir).map_err(|e| e.to_string())?;
+    let staged = temp.path().canonicalize().map_err(|e| e.to_string())?.join("evaluated.glb");
+    let py = "import bpy, os
+sc = bpy.context.scene
+for obj in sc.objects:
+    if obj.type == 'CAMERA' and obj != sc.camera:
+        obj.hide_set(True)
+bpy.ops.export_scene.gltf(filepath=os.environ['JOLTEON_BRIDGE_OUTPUT'], export_format='GLB', use_visible=True, use_renderable=True, export_apply=True, export_cameras=True, export_lights=True)";
     let status = Command::new(&blender_bin)
+        .env("JOLTEON_BRIDGE_OUTPUT", &staged)
         .arg("--background")
         .arg("--factory-startup")
-        .arg(blend_path)
-        .arg("--python-expr")
-        .arg(&py)
+        .arg("--disable-autoexec")
+        .arg(blend_path.canonicalize().map_err(|e| e.to_string())?)
+        .args(["--python-exit-code", "1", "--python-expr", py])
         .status()
         .map_err(|e| format!("spawn blender: {e}"))?;
-    if !status.success() || !cached_glb.exists() {
+    if !status.success() || !staged.is_file() {
         return Err("Blender depsgraph export failed".into());
     }
-    Ok(cached_glb)
+    match std::fs::hard_link(&staged, &cached_glb) {
+        Ok(()) => Ok(cached_glb),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+            && std::fs::symlink_metadata(&cached_glb).is_ok_and(|m| m.is_file()) => Ok(cached_glb),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("publish evaluated GLB: {e}")),
+        // No hard links on this filesystem (exFAT, FAT, some shares). The staged file is in the
+        // same directory, and a concurrent writer would publish identical content for this hash.
+        Err(_) => std::fs::rename(&staged, &cached_glb)
+            .map(|()| cached_glb)
+            .map_err(|e| format!("publish evaluated GLB: {e}")),
+    }
 }
 
 fn find_blender_binary() -> Option<PathBuf> {

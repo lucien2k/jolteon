@@ -1,12 +1,16 @@
 # Jolteon
 
-**A ~1 MB pure-Rust, zero-dependency headless Real-Time + EEVEE-Lite + Cycles-Lite 3D renderer built for AI agents — CLI, WASM, MCP server, and opt-in Apple Metal 3 HW-BVH + 7 KB `MetalRR`.**
+**A headless Rust renderer with native mesh, UV and character authoring, a CLI, a WASM renderer, an MCP server and optional Apple Metal acceleration.**
+
+Build the native CLI and run the two-revision foliage example with `jolteon asset`. The authoring pipeline runs as one binary. Its Rust dependencies and Blender source ports are documented in the [asset authoring workflow](docs/asset-authoring.md).
 
 <p align="center">
   <img src="assets/01_hero.png" alt="Jolteon — 1 MB Pure-Rust Headless 3D Renderer for AI Agents" width="100%" />
 </p>
 
 Jolteon replaces heavyweight headless Blender stacks (`953 MB`) and headless Chromium + Three.js pipelines (`~1.5 GB`) for AI agents with a single pure-Rust binary—combining a 6-line declarative pipe language (`Jolteon-Pipe`), three physically based engines (`realtime`, `fast`, `pt`), OpenPBR v1.1.2 shading, a `7,080 B` neural ray reconstructor (`MetalRR`), and a 9-invariant `--strict` mathematical render oracle. Built to run solo or compose cleanly with [`forma`](https://github.com/wrong-nebula/forma) and `hullyeah`.
+
+The historical benchmarks below were measured on the renderer before asset authoring and capability-based file access were added.
 
 | Metric (`Apple M1`, `macOS arm64`) | **Blender 5.3.0** | **Three.js `v0.187` (Chrome)** | **Jolteon (CPU / Metal 3)** | Delta |
 |---|---:|---:|---:|---:|
@@ -30,7 +34,7 @@ cd jolteon
 # Tier 1: pure-Rust zero-GPU binary (macOS / Linux / Windows)
 cargo build --release --bin jolteon --bin jolteon-mcp
 
-# Tier 2: opt-in Apple Metal 3 HW-BVH + MetalSR + MetalRR (still 0 external crates)
+# Tier 2: opt-in Apple Metal 3 HW-BVH + MetalSR + MetalRR
 cargo build --release --features gpu --bin jolteon
 ```
 
@@ -105,7 +109,7 @@ Jolteon is designed for low-token, closed-loop agent workflows via **MCP**, **CL
 ```
 
 - **Agent Skill included:** Drop [`SKILL.md`](SKILL.md) into your agent's skills directory for zero-shot `Jolteon-Pipe`, MCP, CLI, and `--strict` oracle workflows.
-- **4-tool MCP schema (`509` tokens total):** `eval`, `inspect`, `tx` (O(1) copy-on-write snapshot/rollback), and `export`.
+- **MCP tools:** `eval`, `inspect`, `tx` and `export` operate on the scene. `asset` runs native asset commands, including icons, animations, rigging and mesh edits. Call it with `{"command":"help"}` for signatures. [Authoring examples](docs/asset-authoring.md#authoring-through-mcp)
 - **Constrained decoding & inspection:** `jolteon spec --gbnf` · `jolteon inspect asset.glb --probe 0.5,0.5`
 - **Zero-import WebAssembly (`479 KB`):**
   ```bash
@@ -167,7 +171,7 @@ crates/
 ├── jolteon-cpu/   # Tier 1 Core (0 deps, 0 GPU): realtime + fast + pt, Post-FX, <10 MB 4K PNG, EXR, loaders, oracle
 ├── jolteon-gpu/   # Tier 2 Opt-In Apple Metal 3 HW-BVH + MetalSR (552 B) + MetalRR (7,080 B) + SHaRC (0 deps)
 ├── jolteon-dsl/   # Declarative Jolteon-Pipe DSL, GBNF grammar, O(1) CoW tx Session
-├── jolteon-cli/   # `jolteon` CLI + 509-token 4-tool `jolteon-mcp` + `--eval-blender` bridge
+├── jolteon-cli/   # `jolteon` CLI + stdio `jolteon-mcp` + `--eval-blender` bridge
 └── jolteon-wasm/  # Zero-import wasm32-unknown-unknown (+simd128) C-ABI bundle (479 KB)
 
 autoresearch/      # Watchdog-safe 8×32 spp dataset baker, bit-exact PyTorch mirrors, Colab CLI GPU hillclimbers

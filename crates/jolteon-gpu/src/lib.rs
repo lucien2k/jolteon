@@ -423,6 +423,9 @@ mod imp {
         scene: &Scene,
         cfg: &RenderConfig,
     ) -> Result<RenderOutput, String> {
+        if scene.materials.iter().any(|m| m.textures.channels != [0; 5]) {
+            return Err("multiple texture coordinate sets require the CPU backend".into());
+        }
         let t0 = Instant::now();
         let bvh = SceneBvh::build(scene, cfg.include_collision_hulls, cfg.lod_level);
         let baked_env = BakedEnv::build(&scene.env);
@@ -891,6 +894,9 @@ mod imp {
         cfg: &RenderConfig,
         session: &mut GpuRealtimeSession,
     ) -> Result<Vec<u8>, String> {
+        if scene.materials.iter().any(|m| m.textures.channels != [0; 5]) {
+            return Err("multiple texture coordinate sets require the CPU backend".into());
+        }
         let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
         let rw = ((((cfg.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
         let rh = ((((cfg.height as f32 * scale + 0.5) as u32) + 1) & !1).max(32);

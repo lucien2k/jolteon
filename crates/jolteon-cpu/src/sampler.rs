@@ -200,3 +200,31 @@ where
         });
     }
 }
+
+/// Scoped write access to disjoint pixel spans in a parallel render pass.
+pub(crate) struct PixelPlane<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    borrow: std::marker::PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: span callers guarantee exclusive access to each element.
+unsafe impl<T: Send> Sync for PixelPlane<'_, T> {}
+
+impl<'a, T> PixelPlane<'a, T> {
+    pub fn new(values: &'a mut [T]) -> Self {
+        Self {
+            ptr: values.as_mut_ptr(),
+            len: values.len(),
+            borrow: std::marker::PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// No other live reference may overlap this range.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn span(&self, start: usize, len: usize) -> &mut [T] {
+        assert!(len <= self.len && start <= self.len - len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
+    }
+}

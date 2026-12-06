@@ -10,7 +10,7 @@ Jolteon is a ~1.1 MB pure-Rust, zero-dependency headless 3D renderer built for A
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative lookdev & staging)
-Build and connect `jolteon-mcp` (4 tools, `509` tokens total):
+Build and connect `jolteon-mcp`:
 ```bash
 cargo build --release --bin jolteon-mcp
 # Optional Apple Metal 3 GPU acceleration (still 0 external Rust crates):
@@ -30,6 +30,7 @@ Exposed tools:
 - `inspect` — Probe asset bounds, triangle counts, material slots, or exact pixel UV hits (`--probe u,v`) without mutating state.
 - `tx` — Instant O(1) copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, `reset`.
 - `export` — Render and save `.png` beauty passes, contact sheets (`4view`, `turn6`), or linear multi-AOV + Cryptomatte `.exr`.
+- `asset` — Call with `{"command":"help"}` for native authoring signatures. Supply the command and an ordered `args` array of strings for icons, clips, rigs, wearables and mesh operations.
 
 ### Option B — CLI (single-shot renders & Unix pipes)
 ```bash

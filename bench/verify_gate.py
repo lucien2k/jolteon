@@ -355,13 +355,14 @@ def check_mcp_contract():
             "code": 'render(engine="fast", res=(96, 96), ev=9.0, strict=true)\n',
         }}},
         {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "inspect", "arguments": {"probe_u": 0.5, "probe_v": 0.5}}},
-        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(png_out)}}},
-        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(exr_out)}}},
-        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(sheet_out), "sheet": "4view"}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "export", "arguments": {"path": png_out.name}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "export", "arguments": {"path": exr_out.name}}},
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "export", "arguments": {"path": sheet_out.name, "sheet": "4view"}}},
         {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "tx", "arguments": {"action": "rollback", "tag": "good"}}},
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "asset", "arguments": {"command": "help"}}},
     ]
     payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
-    p = subprocess.run([str(JOLTEON_MCP)], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+    p = subprocess.run([str(JOLTEON_MCP)], env={**os.environ, "JOLTEON_OUTPUT_ROOT": str(OUT_DIR)}, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
     lines = [l for l in p.stdout.splitlines() if l.strip()]
     resps = {json.loads(l)["id"]: json.loads(l) for l in lines}
 
@@ -375,6 +376,9 @@ def check_mcp_contract():
     probe_txt = resps.get(6, {}).get("result", {}).get("content", [{}])[0].get("text", "")
     probe_ok = "probe(0.500,0.500): hit=" in probe_txt
     exports_ok = png_out.exists() and png_out.stat().st_size > 100 and exr_out.exists() and exr_out.stat().st_size > 100 and sheet_out.exists() and sheet_out.stat().st_size > 100
+    help_reply = resps.get(11, {}).get("result", {})
+    asset_help = help_reply.get("content", [{}])[0].get("text", "")
+    asset_ok = help_reply.get("isError") is False and "  icon " in asset_help and "  playback " in asset_help
     rollback_ok = not resps.get(10, {}).get("result", {}).get("isError", True)
 
     return {
@@ -388,9 +392,11 @@ def check_mcp_contract():
         "probe_line": next((l for l in probe_txt.splitlines() if "probe(" in l), ""),
         "exports_ok": exports_ok,
         "rollback_ok": rollback_ok,
+        "asset_help_ok": asset_ok,
         "pass": (
             p.returncode == 0
-            and tool_names == ["eval", "inspect", "tx", "export"]
+            and tool_names == ["eval", "inspect", "tx", "export", "asset"]
+            and asset_ok
             and est_tokens < 800
             and eval_ok
             and strict_fail_caught

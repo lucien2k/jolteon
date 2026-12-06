@@ -72,13 +72,36 @@ pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str)
 /// entire file in RAM; supports `.gltf` with external `.bin`/`.jpg`/`.png` resources!).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_scene_path(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
+    // The user named this file directly, so its references resolve like ordinary paths
+    // (e.g. `../textures/bark.png`). Hosts that need confinement use `load_in_dir`.
+    load_open_file(scene, file, &ResourceDir::ambient(path), path, alias)
+}
+
+/// Resolve the main asset and its resources through directory capabilities.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_in_dir(scene: &mut Scene, root: &jolteon_io::Dir, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    let resources = ResourceDir::for_asset(root, path).map_err(|e| e.to_string())?;
+    let file = root.open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
+    load_open_file(scene, file.into_std(), &resources, path, alias)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type ResourceDir = jolteon_io::ResourceDir;
+#[cfg(target_arch = "wasm32")]
+type ResourceDir = ();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_open_file(scene: &mut Scene, mut file: std::fs::File, dir: &ResourceDir, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    use std::io::Read;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
     if ext == "glb" {
-        return load_glb_file(scene, path, alias);
+        return load_glb_file(scene, file, dir, alias);
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if ext == "gltf" && !bytes.starts_with(b"glTF") {
-        load_gltf_bytes(scene, &bytes, path.parent(), alias)
+        load_gltf_bytes(scene, &bytes, Some(dir), alias)
     } else {
         load_scene_bytes(scene, &bytes, &ext, alias)
     }
@@ -118,7 +141,9 @@ impl JVal {
 pub fn parse_json(src: &str) -> Result<JVal, String> {
     let b = src.as_bytes();
     let mut i = 0usize;
-    let v = j_val(b, &mut i)?;
+    let v = j_val(b, &mut i, 0)?;
+    j_ws(b, &mut i);
+    if i != b.len() { return Err("json: trailing content".into()); }
     Ok(v)
 }
 
@@ -156,7 +181,8 @@ fn j_str(b: &[u8], i: &mut usize) -> Result<String, String> {
     Err("json: unterminated string".into())
 }
 
-fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
+fn j_val(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
+    if depth > 128 { return Err("json: excessive nesting".into()); }
     j_ws(b, i);
     if *i >= b.len() { return Err("json: unexpected EOF".into()); }
     match b[*i] {
@@ -172,7 +198,7 @@ fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
                 j_ws(b, i);
                 if *i >= b.len() || b[*i] != b':' { return Err("json: expected ':'".into()); }
                 *i += 1;
-                let v = j_val(b, i)?;
+                let v = j_val(b, i, depth + 1)?;
                 m.insert(k, v);
                 j_ws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; continue; }
@@ -187,7 +213,7 @@ fn j_val(b: &[u8], i: &mut usize) -> Result<JVal, String> {
             j_ws(b, i);
             if *i < b.len() && b[*i] == b']' { *i += 1; return Ok(JVal::Arr(a)); }
             loop {
-                a.push(j_val(b, i)?);
+                a.push(j_val(b, i, depth + 1)?);
                 j_ws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; continue; }
                 if *i < b.len() && b[*i] == b']' { *i += 1; break; }
@@ -242,7 +268,7 @@ fn decode_base64_data_uri(uri: &str) -> Option<Vec<u8>> {
 fn load_gltf_bytes(
     scene: &mut Scene,
     json_bytes: &[u8],
-    base_dir: Option<&std::path::Path>,
+    base_dir: Option<&ResourceDir>,
     alias: &str,
 ) -> Result<Vec<usize>, String> {
     let json_str = std::str::from_utf8(json_bytes).map_err(|_| "gltf: invalid utf8 JSON")?;
@@ -256,12 +282,8 @@ fn load_gltf_bytes(
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let p = match base_dir {
-                        Some(bd) => bd.join(uri),
-                        None => std::path::PathBuf::from(uri),
-                    };
-                    let data = std::fs::read(&p)
-                        .map_err(|e| format!("gltf: failed to read buffer '{}': {e}", p.display()))?;
+                    let dir = base_dir.ok_or("external buffer needs a file-backed asset")?;
+                    let data = dir.read_uri(uri).map_err(|e| format!("gltf buffer '{uri}': {e}"))?;
                     owned_bufs.push(data);
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -304,7 +326,7 @@ impl<'a> BinSource<'a> {
         match self {
             BinSource::Slices(s) => {
                 let slice = s.get(buf_i).copied()?;
-                if off + len <= slice.len() {
+                if off.checked_add(len).is_some_and(|end| end <= slice.len()) {
                     Some(std::borrow::Cow::Borrowed(&slice[off..off + len]))
                 } else {
                     None
@@ -313,7 +335,7 @@ impl<'a> BinSource<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             BinSource::GlbFile { file, bin_off, bin_len } => {
                 use std::io::{Read, Seek, SeekFrom};
-                if buf_i != 0 || off + len > *bin_len {
+                if buf_i != 0 || off.checked_add(len).is_none_or(|end| end > *bin_len) {
                     return None;
                 }
                 let mut f = file.lock().ok()?;
@@ -329,9 +351,8 @@ impl<'a> BinSource<'a> {
 /// Stream a `.glb` directly from disk: reads only the small JSON chunk + on-demand accessor/image
 /// byte ranges so a 70 MB `.glb` never sits in RAM simultaneously with decoded meshes & BVH4!
 #[cfg(not(target_arch = "wasm32"))]
-fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+fn load_glb_file(scene: &mut Scene, mut f: std::fs::File, dir: &ResourceDir, alias: &str) -> Result<Vec<usize>, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if file_len < 20 {
         return Err("glb: file too small".into());
@@ -377,7 +398,7 @@ fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Resu
     let root = parse_json(json_str)?;
     drop(jb);
     let src = BinSource::GlbFile { file: std::sync::Mutex::new(f), bin_off, bin_len };
-    load_gltf_core(scene, &root, &src, path.parent(), alias)
+    load_gltf_core(scene, &root, &src, Some(dir), alias)
 }
 
 pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
@@ -413,7 +434,7 @@ fn load_gltf_core<'a>(
     scene: &mut Scene,
     root: &JVal,
     bin_src: &BinSource<'a>,
-    base_dir: Option<&std::path::Path>,
+    base_dir: Option<&ResourceDir>,
     alias: &str,
 ) -> Result<Vec<usize>, String> {
     let buffer_views = root.get("bufferViews").and_then(|v| v.as_arr()).unwrap_or(&[]);
@@ -428,7 +449,7 @@ fn load_gltf_core<'a>(
         BufRange(usize, usize, usize),
         Owned(Vec<u8>),
         #[cfg(not(target_arch = "wasm32"))]
-        File(std::path::PathBuf),
+        File(String),
     }
     let mut img_sources: Vec<ImgSource> = Vec::with_capacity(images.len());
     for img in images {
@@ -437,7 +458,7 @@ fn load_gltf_core<'a>(
                 let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
                 let off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
                 let len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
-                if off + len <= bin_src.buf_len(buf_i) {
+                if off.checked_add(len).is_some_and(|end| end <= bin_src.buf_len(buf_i)) {
                     img_sources.push(ImgSource::BufRange(buf_i, off, len));
                     continue;
                 }
@@ -449,11 +470,14 @@ fn load_gltf_core<'a>(
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let p = match base_dir {
-                    Some(bd) => bd.join(uri),
-                    None => std::path::PathBuf::from(uri),
-                };
-                img_sources.push(ImgSource::File(p));
+                let dir = base_dir.ok_or("external image needs a file-backed asset")?;
+                img_sources.push(ImgSource::File(uri.to_owned()));
+                // Preserve the existing fallback for missing textures. Refuse forbidden paths.
+                if let Err(e) = dir.uri_size(uri) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("gltf image '{uri}': {e}"));
+                    }
+                }
                 continue;
             }
         }
@@ -501,7 +525,7 @@ fn load_gltf_core<'a>(
             }
             ImgSource::Owned(v) => decode_image_rgba(v).ok(),
             #[cfg(not(target_arch = "wasm32"))]
-            ImgSource::File(p) => std::fs::read(p).ok().and_then(|b| decode_image_rgba(&b).ok()),
+            ImgSource::File(p) => base_dir.and_then(|dir| dir.read_uri(p).ok()).and_then(|b| decode_image_rgba(&b).ok()),
             ImgSource::None => None,
         };
         if let Some((w, h, rgba)) = dec {
@@ -524,7 +548,7 @@ fn load_gltf_core<'a>(
         let total_img_bytes: usize = img_sources.iter().map(|s| match s {
             ImgSource::BufRange(_, _, len) => *len,
             ImgSource::Owned(b) => b.len(),
-            ImgSource::File(p) => std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
+            ImgSource::File(p) => base_dir.and_then(|dir| dir.uri_size(p).ok()).map_or(0, |n| n as usize),
             ImgSource::None => 0,
         }).sum();
         if total_img_bytes > 2_000_000 || images.len() <= 1 {
@@ -604,6 +628,7 @@ fn load_gltf_core<'a>(
             }
             if let Some(bct) = pmr.get("baseColorTexture") {
                 if let Some(ti) = bct.get("index").and_then(|v| v.as_usize()) {
+                    mtex.channels[0] = bct.get("texCoord").and_then(|v| v.as_usize()).unwrap_or(0);
                     mtex.base_color = register_tex(scene, ti, true);
                 }
                 if let Some(tt) = bct.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
@@ -613,6 +638,7 @@ fn load_gltf_core<'a>(
             }
             if let Some(mrt) = pmr.get("metallicRoughnessTexture") {
                 if let Some(ti) = mrt.get("index").and_then(|v| v.as_usize()) {
+                    mtex.channels[1] = mrt.get("texCoord").and_then(|v| v.as_usize()).unwrap_or(0);
                     mtex.metallic_roughness = register_tex(scene, ti, false);
                 }
                 if !has_uv_xform {
@@ -625,7 +651,8 @@ fn load_gltf_core<'a>(
         }
         if let Some(nt) = mj.get("normalTexture") {
             if let Some(ti) = nt.get("index").and_then(|v| v.as_usize()) {
-                mtex.normal = register_tex(scene, ti, false);
+                mtex.channels[4] = nt.get("texCoord").and_then(|v| v.as_usize()).unwrap_or(0);
+                    mtex.normal = register_tex(scene, ti, false);
             }
             if let Some(sc) = nt.get("scale").and_then(|v| v.as_f32()) {
                 mtex.normal_scale = sc;
@@ -638,7 +665,8 @@ fn load_gltf_core<'a>(
         }
         if let Some(ot) = mj.get("occlusionTexture") {
             if let Some(ti) = ot.get("index").and_then(|v| v.as_usize()) {
-                mtex.occlusion = register_tex(scene, ti, false);
+                mtex.channels[2] = ot.get("texCoord").and_then(|v| v.as_usize()).unwrap_or(0);
+                    mtex.occlusion = register_tex(scene, ti, false);
             }
             if let Some(st) = ot.get("strength").and_then(|v| v.as_f32()) {
                 mtex.occlusion_strength = st;
@@ -650,7 +678,8 @@ fn load_gltf_core<'a>(
         }
         if let Some(et) = mj.get("emissiveTexture") {
             if let Some(ti) = et.get("index").and_then(|v| v.as_usize()) {
-                mtex.emissive = register_tex(scene, ti, true);
+                mtex.channels[3] = et.get("texCoord").and_then(|v| v.as_usize()).unwrap_or(0);
+                    mtex.emissive = register_tex(scene, ti, true);
             }
         }
         if let Some(am) = mj.get("alphaMode").and_then(|v| v.as_str()) {
@@ -721,8 +750,11 @@ fn load_gltf_core<'a>(
         let bv_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
         let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
         let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(comps * 4);
-        let base = bv_off + acc_off;
-        let byte_len = (count - 1) * stride + comps * 4;
+        if stride < comps * 4 { return Vec::new(); }
+        let Some(base) = bv_off.checked_add(acc_off) else { return Vec::new() };
+        let Some(byte_len) = (count - 1).checked_mul(stride).and_then(|n| n.checked_add(comps * 4)) else { return Vec::new() };
+        let view_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
+        if acc_off.checked_add(byte_len).is_none_or(|end| end > view_len) { return Vec::new(); }
         let Some(raw) = bin_src.read_range(buf_i, base, byte_len) else { return Vec::new(); };
         let bin_slice: &[u8] = &raw;
         let mut out = Vec::with_capacity(count * comps);
@@ -737,6 +769,47 @@ fn load_gltf_core<'a>(
         out
     };
 
+    // Texture coordinates may be float or (normalized) 8/16-bit integers (core glTF and
+    // KHR_mesh_quantization). Returns an empty vector when the accessor cannot be read.
+    let read_accessor_uv = |acc_idx: usize| -> Vec<f32> {
+        let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
+        let comp_type = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5126);
+        let elem = match comp_type { 5120 | 5121 => 1usize, 5122 | 5123 => 2, 5126 => return read_accessor_f32(acc_idx, 2), _ => return Vec::new() };
+        let normalized = matches!(acc.get("normalized"), Some(JVal::Bool(true)));
+        let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        if count == 0 { return Vec::new(); }
+        let Some(bv) = acc.get("bufferView").and_then(|v| v.as_usize()).and_then(|i| buffer_views.get(i)) else { return Vec::new(); };
+        let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
+        let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(2 * elem);
+        if stride < 2 * elem { return Vec::new(); }
+        let Some(base) = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0).checked_add(acc_off) else { return Vec::new() };
+        let Some(byte_len) = (count - 1).checked_mul(stride).and_then(|n| n.checked_add(2 * elem)) else { return Vec::new() };
+        let view_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
+        if acc_off.checked_add(byte_len).is_none_or(|end| end > view_len) { return Vec::new(); }
+        let Some(raw) = bin_src.read_range(buf_i, base, byte_len) else { return Vec::new(); };
+        let component = |o: usize| -> f32 {
+            match comp_type {
+                5120 => { let v = raw[o] as i8 as f32; if normalized { (v / 127.0).max(-1.0) } else { v } }
+                5121 => { let v = raw[o] as f32; if normalized { v / 255.0 } else { v } }
+                5122 => { let v = i16::from_le_bytes([raw[o], raw[o + 1]]) as f32; if normalized { (v / 32767.0).max(-1.0) } else { v } }
+                _ => { let v = u16::from_le_bytes([raw[o], raw[o + 1]]) as f32; if normalized { v / 65535.0 } else { v } }
+            }
+        };
+        (0..count).flat_map(|k| [component(k * stride), component(k * stride + elem)]).collect()
+    };
+
+    // Upper bound for an accessor's element count from the bytes actually present, so a
+    // forged `count` cannot force a huge allocation.
+    let accessor_capacity = |acc_idx: usize, min_elem_bytes: usize| -> usize {
+        let Some(acc) = accessors.get(acc_idx) else { return 0 };
+        let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        let buf_i = acc.get("bufferView").and_then(|v| v.as_usize())
+            .and_then(|i| buffer_views.get(i))
+            .and_then(|bv| bv.get("buffer")).and_then(|v| v.as_usize()).unwrap_or(0);
+        count.min(bin_src.buf_len(buf_i) / min_elem_bytes)
+    };
+
     let read_indices = |acc_idx: usize| -> Vec<u32> {
         let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
         let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
@@ -745,10 +818,12 @@ fn load_gltf_core<'a>(
         let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
         let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
         let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
-        let base = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0)
-            + acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+        let Some(base) = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0).checked_add(acc_off) else { return Vec::new() };
         let elem_bytes = match comp_type { 5121 => 1usize, 5123 => 2, _ => 4 };
-        let Some(raw) = bin_src.read_range(buf_i, base, count * elem_bytes) else { return Vec::new(); };
+        let Some(len) = count.checked_mul(elem_bytes) else { return Vec::new() };
+        if acc_off.checked_add(len).is_none_or(|end| end > bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0)) { return Vec::new(); }
+        let Some(raw) = bin_src.read_range(buf_i, base, len) else { return Vec::new(); };
         let bin_slice: &[u8] = &raw;
         let mut out = Vec::with_capacity(count);
         match comp_type {
@@ -782,26 +857,21 @@ fn load_gltf_core<'a>(
         let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut mesh = Mesh { name: if mname.is_empty() { format!("{alias}_{mi}") } else { mname.clone() }, ..Mesh::default() };
 
-        // Pre-compute exact vertex & triangle counts so Vecs never double on multi-million-tri assets!
         let prims = mj.get("primitives").and_then(|v| v.as_arr()).unwrap_or(&[]);
-        let mut est_v = 0usize;
-        let mut est_t = 0usize;
-        let mut has_any_uv = false;
-        let mut has_any_tan = false;
+        // Reserve exact vertex and triangle counts so multi-million-triangle meshes don't
+        // double their buffers while loading. Counts are capped by the bytes present.
+        let (mut est_v, mut est_t, mut has_any_uv, mut has_any_tan) = (0usize, 0usize, false, false);
         for prim in prims {
-            if let Some(attrs) = prim.get("attributes") {
-                if let Some(pa) = attrs.get("POSITION").and_then(|v| v.as_usize()) {
-                    let vc = accessors.get(pa).and_then(|a| a.get("count")).and_then(|v| v.as_usize()).unwrap_or(0);
-                    est_v += vc;
-                    if let Some(ia) = prim.get("indices").and_then(|v| v.as_usize()) {
-                        est_t += accessors.get(ia).and_then(|a| a.get("count")).and_then(|v| v.as_usize()).unwrap_or(0) / 3;
-                    } else {
-                        est_t += vc / 3;
-                    }
-                }
-                if attrs.get("TEXCOORD_0").is_some() { has_any_uv = true; }
-                if attrs.get("TANGENT").is_some() { has_any_tan = true; }
-            }
+            let Some(attrs) = prim.get("attributes") else { continue };
+            let Some(pa) = attrs.get("POSITION").and_then(|v| v.as_usize()) else { continue };
+            let vc = accessor_capacity(pa, 12);
+            est_v = est_v.saturating_add(vc);
+            est_t = est_t.saturating_add(match prim.get("indices").and_then(|v| v.as_usize()) {
+                Some(ia) => accessor_capacity(ia, 1) / 3,
+                None => vc / 3,
+            });
+            has_any_uv |= attrs.get("TEXCOORD_0").is_some();
+            has_any_tan |= attrs.get("TANGENT").is_some();
         }
         mesh.positions.reserve_exact(est_v);
         mesh.normals.reserve_exact(est_v);
@@ -809,7 +879,6 @@ fn load_gltf_core<'a>(
         if has_any_tan { mesh.tangents.reserve_exact(est_v); }
         mesh.indices.reserve_exact(est_t);
         mesh.tri_materials.reserve_exact(est_t);
-
         let mut any_uv = false;
         for prim in prims {
             let Some(attrs) = prim.get("attributes") else { continue };
@@ -818,11 +887,22 @@ fn load_gltf_core<'a>(
             let v_count = pos_raw.len() / 3;
             if v_count == 0 { continue; }
             let nrm_raw = attrs.get("NORMAL").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 3)).unwrap_or_default();
-            let uv_raw = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 2)).unwrap_or_default();
+            let uv_raw = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).map(read_accessor_uv).unwrap_or_default();
             let tan_raw = attrs.get("TANGENT").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 4)).unwrap_or_default();
             if !uv_raw.is_empty() { any_uv = true; }
 
             let base_v = mesh.positions.len() as u32;
+            if let JVal::Obj(attributes) = attrs {
+                for (name, accessor) in attributes {
+                    let Some(channel) = name.strip_prefix("TEXCOORD_").and_then(|n| n.parse::<usize>().ok()).filter(|&n| n > 0) else { continue };
+                    let raw = accessor.as_usize().map(read_accessor_uv).unwrap_or_default();
+                    // Like TEXCOORD_0, an unreadable set is skipped; materials using it sample (0, 0).
+                    if raw.len() != v_count * 2 { continue; }
+                    let coords = mesh.extra_uvs.entry(channel).or_default();
+                    coords.resize(base_v as usize, Vec2::ZERO);
+                    coords.extend(raw.chunks_exact(2).map(|p| Vec2::new(p[0], p[1])));
+                }
+            }
             for v in 0..v_count {
                 mesh.positions.push(Vec3::new(pos_raw[v * 3], pos_raw[v * 3 + 1], pos_raw[v * 3 + 2]));
                 if nrm_raw.len() >= (v + 1) * 3 {
@@ -855,6 +935,9 @@ fn load_gltf_core<'a>(
             } else {
                 (0..v_count as u32).collect()
             };
+            if idx_raw.iter().any(|&i| i as usize >= v_count) || mesh.positions.len() > u32::MAX as usize {
+                return Err(format!("gltf: invalid indices in mesh {mname}"));
+            }
             for tri in idx_raw.chunks_exact(3) {
                 mesh.indices.push([base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
                 mesh.tri_materials.push(mat_idx);
@@ -880,7 +963,8 @@ fn load_gltf_core<'a>(
     for n in nodes {
         for ch in n.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
             if let Some(ci) = ch.as_usize() {
-                if ci < has_parent.len() { has_parent[ci] = true; }
+                if ci >= nodes.len() || has_parent[ci] { return Err("gltf: invalid node hierarchy".into()); }
+                has_parent[ci] = true;
             }
         }
     }
@@ -979,11 +1063,6 @@ fn load_gltf_core<'a>(
             }
         }
 
-        for ch in node.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
-            if let Some(ci) = ch.as_usize() {
-                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs);
-            }
-        }
     }
 
     if nodes.is_empty() {
@@ -997,11 +1076,17 @@ fn load_gltf_core<'a>(
             created_objs.push(scene.add_object(obj));
         }
     } else {
-        for ni in 0..nodes.len() {
-            if !has_parent[ni] {
-                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
+        let mut stack: Vec<_> = (0..nodes.len()).rev().filter(|&i| !has_parent[i]).map(|i| (i, yup_to_zup)).collect();
+        let mut visited = 0;
+        while let Some((ni, parent)) = stack.pop() {
+            visit_node(ni, parent, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
+            let world = parent * parse_gltf_node_matrix(&nodes[ni]);
+            for child in nodes[ni].get("children").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().rev() {
+                stack.push((child.as_usize().ok_or("gltf: invalid child index")?, world));
             }
+            visited += 1;
         }
+        if visited != nodes.len() { return Err("gltf: cyclic node hierarchy".into()); }
     }
 
     Ok(created_objs)

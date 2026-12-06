@@ -310,8 +310,10 @@ const server = http.createServer((req, res) => {
     fs.createReadStream(assetAbs).pipe(res);
   } else if (req.url.startsWith('/three/')) {
     const rel = req.url.slice('/three/'.length);
-    const full = path.join(threeDir, 'node_modules/three', rel);
-    if (fs.existsSync(full)) {
+    const root = fs.realpathSync(path.join(threeDir, 'node_modules/three'));
+    const candidate = path.resolve(root, rel);
+    const full = fs.existsSync(candidate) ? fs.realpathSync(candidate) : '';
+    if (full.startsWith(root + path.sep) && fs.statSync(full).isFile()) {
       res.writeHead(200, { 'content-type': 'application/javascript' });
       fs.createReadStream(full).pipe(res);
     } else {

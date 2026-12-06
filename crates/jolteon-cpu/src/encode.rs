@@ -372,6 +372,11 @@ impl HuffTable {
             if l > 15 { return Err("inflate: invalid code length".into()); }
             if l > 0 { counts[l as usize] += 1; }
         }
+        let mut available = 1i32;
+        for &count in &counts[1..] {
+            available = available * 2 - i32::from(count);
+            if available < 0 { return Err("inflate: oversubscribed Huffman tree".into()); }
+        }
         let mut offsets = [0u16; 16];
         let mut total = 0u16;
         for b in 1..16 {
@@ -455,15 +460,15 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
 /// Pure-Rust zlib inflate with exact pre-allocated output capacity (avoids 2× Vec doubling on large PNGs).
 pub fn zlib_decompress_with_capacity(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 { return Err("zlib: truncated stream".into()); }
-    inflate_raw_with_capacity(&data[2..data.len() - 4], cap)
+    inflate_raw_with_capacity(&data[2..data.len() - 4], cap, usize::MAX)
 }
 
 /// Pure-Rust RFC 1951 raw deflate inflate.
 pub fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
-    inflate_raw_with_capacity(data, data.len().saturating_mul(4).max(1024))
+    inflate_raw_with_capacity(data, data.len().saturating_mul(4).max(1024), usize::MAX)
 }
 
-fn inflate_raw_with_capacity(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+fn inflate_raw_with_capacity(data: &[u8], cap: usize, limit: usize) -> Result<Vec<u8>, String> {
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
         35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
@@ -483,7 +488,8 @@ fn inflate_raw_with_capacity(data: &[u8], cap: usize) -> Result<Vec<u8>, String>
     const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
     let mut br = BitReader::new(data);
-    let mut out = Vec::with_capacity(cap);
+    let mut out = Vec::new();
+    out.try_reserve(cap.min(limit)).map_err(|_| "inflate: allocation too large")?;
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -491,7 +497,8 @@ fn inflate_raw_with_capacity(data: &[u8], cap: usize) -> Result<Vec<u8>, String>
         if btype == 0 {
             br.align_byte();
             let len = br.read_u16_le()? as usize;
-            let _nlen = br.read_u16_le()?;
+            if br.read_u16_le()? != !(len as u16) { return Err("inflate: invalid stored block length".into()); }
+            if len > limit - out.len() { return Err("inflate: output exceeds scanline size".into()); }
             for _ in 0..len {
                 out.push(br.read_bits(8)? as u8);
             }
@@ -538,6 +545,7 @@ fn inflate_raw_with_capacity(data: &[u8], cap: usize) -> Result<Vec<u8>, String>
             loop {
                 let sym = lit_tbl.decode(&mut br)? as usize;
                 if sym < 256 {
+                    if out.len() == limit { return Err("inflate: output exceeds scanline size".into()); }
                     out.push(sym as u8);
                 } else if sym == 256 {
                     break;
@@ -549,6 +557,7 @@ fn inflate_raw_with_capacity(data: &[u8], cap: usize) -> Result<Vec<u8>, String>
                     if d_idx >= 30 { return Err("inflate: bad dist sym".into()); }
                     let dist = DIST_BASE[d_idx] + br.read_bits(DIST_EX[d_idx])? as usize;
                     if dist == 0 || dist > out.len() { return Err("inflate: bad backreference".into()); }
+                    if length > limit - out.len() { return Err("inflate: output exceeds scanline size".into()); }
                     for _ in 0..length {
                         let b = out[out.len() - dist];
                         out.push(b);
@@ -579,7 +588,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
         let tag = &bytes[pos + 4..pos + 8];
-        if pos + 12 + len > bytes.len() { break; }
+        if len > bytes.len() - pos - 12 { return Err("png: truncated chunk".into()); }
         let payload = &bytes[pos + 8..pos + 8 + len];
         match tag {
             b"IHDR" if len >= 13 => {
@@ -613,16 +622,20 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
     let w = width as usize;
     let h = height as usize;
-    let stride = w * bpp;
-    let expected = h.saturating_mul(stride + 1);
-    let raw = zlib_decompress_with_capacity(&idat, expected)?;
+    let rgba_len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or("png: dimensions overflow")?;
+    let stride = w.checked_mul(bpp).ok_or("png: row size overflow")?;
+    let expected = stride.checked_add(1).and_then(|n| n.checked_mul(h)).ok_or("png: scanline size overflow")?;
+    if idat.len() < 6 { return Err("png: truncated zlib stream".into()); }
+    let capacity = expected.min(idat.len().saturating_mul(4));
+    let raw = inflate_raw_with_capacity(&idat[2..idat.len() - 4], capacity, expected)?;
     drop(idat);
     if raw.len() < expected { return Err("png: truncated scanlines".into()); }
 
     // Unfilter scanlines streaming row-by-row directly into final RGBA8 (avoids a full H*stride `recon` copy!).
     let mut prev_row = vec![0u8; stride];
     let mut curr_row = vec![0u8; stride];
-    let mut rgba = Vec::with_capacity(w * h * 4);
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_len).map_err(|_| "png: image too large")?;
     for y in 0..h {
         let ftype = raw[y * (stride + 1)];
         let src = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
@@ -871,5 +884,19 @@ mod tests {
         let (dw, dh, decoded) = decode_png_rgba(&out).expect("stream PNG must decode cleanly");
         assert_eq!((dw, dh), (w, h));
         assert_eq!(decoded, rgba, "StreamPngEncoder must roundtrip bit-identically");
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_inflate_accepts_the_exact_output_length() {
+        let scanline = [0u8; 256];
+        let compressed = zlib_compress_fast(&scanline);
+        let body = &compressed[2..compressed.len() - 4];
+        assert_eq!(inflate_raw_with_capacity(body, 8, 256).unwrap(), scanline);
+        assert!(inflate_raw_with_capacity(body, 8, 255).is_err());
     }
 }

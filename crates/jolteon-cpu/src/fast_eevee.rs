@@ -7,7 +7,7 @@
 //! - Half-Res SSILVB (`u32` 32-sector visibility bitmask AO + 1-bounce colored GI + bent normal)
 //! - Selective Half-Res Screen-Space Reflections (`roughness < 0.35`, IBL fallback)
 
-use crate::bsdf::{eval_bsdf, fresnel_dielectric, fresnel_f82_tint, ggx_ess, SurfacePoint};
+use crate::bsdf::{eval_bsdf, fresnel_dielectric, fresnel_f82_tint, ggx_ess, passes_alpha_mask, SurfacePoint};
 use crate::env::BakedEnv;
 use crate::postfx::RenderBuffers;
 use crate::sampler::{interleaved_gradient_noise, parallel_for_chunks, vogel_disk_sample};
@@ -25,6 +25,8 @@ struct ProjectedTri {
     sy: [f32; 3],
     /// Reverse-Z depth `z_near / z` in `(0, 1]` (`1.0` = near, `0.0` = inf).
     rev_z: [f32; 3],
+    // Original face coordinates at the clipped triangle vertices.
+    bary: [Vec2; 3],
     min_x: i32,
     max_x: i32,
     min_y: i32,
@@ -111,7 +113,7 @@ impl ShadowMap {
                     if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                         let z = w0 * rz[0] + w1 * rz[1] + w2 * rz[2];
                         let idx = py as usize * size + px as usize;
-                        if z > depth[idx] {
+                        if z > depth[idx] && passes_alpha_mask(scene, tri, w1, w2) {
                             depth[idx] = z;
                         }
                     }
@@ -212,6 +214,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
         let poly_in = [to_view(p0), to_view(p1), to_view(p2)];
         // Sutherland-Hodgman near-plane clip (`vz >= z_near`) -> 0, 3, or 4 vertices
         let mut poly = [Vec3::ZERO; 4];
+        let basis = [Vec2::ZERO, Vec2::new(1., 0.), Vec2::new(0., 1.)];
+        let mut bary = [Vec2::ZERO; 4];
         let mut n_poly = 0usize;
         for i in 0..3 {
             let a = poly_in[i];
@@ -219,11 +223,13 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let a_in = a.z >= zn;
             let b_in = b.z >= zn;
             if a_in {
+                bary[n_poly] = basis[i];
                 poly[n_poly] = a;
                 n_poly += 1;
             }
             if a_in != b_in {
                 let t = (zn - a.z) / (b.z - a.z);
+                bary[n_poly] = basis[i] + (basis[(i + 1) % 3] - basis[i]) * t;
                 poly[n_poly] = a + (b - a) * t;
                 n_poly += 1;
             }
@@ -267,6 +273,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 sx: [pv0.0, pv1.0, pv2.0],
                 sy: [pv0.1, pv1.1, pv2.1],
                 rev_z: [pv0.2, pv1.2, pv2.2],
+                bary: [bary[0], bary[k], bary[k + 1]],
                 min_x, max_x, min_y, max_y,
                 tri_idx: ti,
             });
@@ -311,6 +318,8 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let area = edge_fn(pt.sx[0], pt.sy[0], pt.sx[1], pt.sy[1], pt.sx[2], pt.sy[2]);
             let inv_area = 1.0 / area;
             let tri_tag = (pt.tri_idx as u64) + 1;
+            let tri = &bvh.tris[pt.tri_idx as usize];
+            let masked = scene.materials[tri.mat_idx as usize].pbr.flags & jolteon_ir::LOBE_ALPHA_MASK != 0;
 
             for py in by0..=by1 {
                 let fy = py as f32 + 0.5;
@@ -325,6 +334,16 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                         let packed = ((rz.to_bits() as u64) << 32) | tri_tag;
                         let li = row_off + (px - x0) as usize;
                         if packed > local_vz[li] {
+                            if masked {
+                                let weights = match scene.camera.projection {
+                                    CameraProjection::Perspective => [
+                                        w0 * pt.rev_z[0] / rz, w1 * pt.rev_z[1] / rz, w2 * pt.rev_z[2] / rz,
+                                    ],
+                                    CameraProjection::Orthographic { .. } => [w0, w1, w2],
+                                };
+                                let bary = pt.bary[0] * weights[0] + pt.bary[1] * weights[1] + pt.bary[2] * weights[2];
+                                if !passes_alpha_mask(scene, tri, bary.x, bary.y) { continue; }
+                            }
                             local_vz[li] = packed;
                         }
                     }
@@ -357,10 +376,17 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     // Parallel row bands for resolve
     let row_results: Vec<(Vec<f64>, f64, u64, u64)> = {
         use std::sync::Mutex;
-        let out_ptr = &mut buf as *mut RenderBuffers as usize;
-        let wp_ptr = world_pos.as_mut_ptr() as usize;
-        let dh_ptr = direct_hdr.as_mut_ptr() as usize;
-        let vz_ptr = view_z.as_mut_ptr() as usize;
+        use crate::sampler::PixelPlane;
+        let albedo_plane = PixelPlane::new(&mut buf.albedo);
+        let alpha_plane = PixelPlane::new(&mut buf.alpha);
+        let beauty_plane = PixelPlane::new(&mut buf.beauty);
+        let depth_plane = PixelPlane::new(&mut buf.depth);
+        let normal_plane = PixelPlane::new(&mut buf.normal);
+        let obj_id_plane = PixelPlane::new(&mut buf.obj_id);
+        let roughness_plane = PixelPlane::new(&mut buf.roughness);
+        let wp_slice_plane = PixelPlane::new(&mut world_pos);
+        let dh_slice_plane = PixelPlane::new(&mut direct_hdr);
+        let vz_slice_plane = PixelPlane::new(&mut view_z);
         let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64)>::new());
 
         parallel_for_chunks(h, |y| {
@@ -369,43 +395,49 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let mut sh_hits = 0u64;
             let mut sh_tests = 0u64;
 
-            // SAFETY: each chunk `y` exclusively writes row `y` across all buffers.
-            let b_ref = unsafe { &mut *(out_ptr as *mut RenderBuffers) };
-            let wp_slice = unsafe { std::slice::from_raw_parts_mut(wp_ptr as *mut Vec3, w * h) };
-            let dh_slice = unsafe { std::slice::from_raw_parts_mut(dh_ptr as *mut Vec3, w * h) };
-            let vz_slice = unsafe { std::slice::from_raw_parts_mut(vz_ptr as *mut f32, w * h) };
-
+            // SAFETY: Each worker owns a distinct row until this pass joins.
+            let start = y * w;
+            let albedo = unsafe { albedo_plane.span(start, w) };
+            let alpha = unsafe { alpha_plane.span(start, w) };
+            let beauty = unsafe { beauty_plane.span(start, w) };
+            let depth = unsafe { depth_plane.span(start, w) };
+            let normal = unsafe { normal_plane.span(start, w) };
+            let obj_id = unsafe { obj_id_plane.span(start, w) };
+            let roughness = unsafe { roughness_plane.span(start, w) };
+            let wp_slice = unsafe { wp_slice_plane.span(start, w) };
+            let dh_slice = unsafe { dh_slice_plane.span(start, w) };
+            let vz_slice = unsafe { vz_slice_plane.span(start, w) };
             for x in 0..w {
                 let idx = y * w + x;
                 let packed = vbuf[idx].load(Ordering::Relaxed);
-                let ray_dir = primary_ray_dir(&scene.camera, x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, cam_r, cam_u, cam_f, half_w, half_h);
+                let (ray_origin, ray_dir) = primary_ray(&scene.camera, x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, cam_r, cam_u, cam_f, half_w, half_h);
 
                 if packed == 0 {
                     let bg = env.eval_dir(ray_dir);
-                    b_ref.beauty[idx] = bg;
-                    dh_slice[idx] = bg;
-                    b_ref.alpha[idx] = if cfg.transparent_bg { 0.0 } else { 1.0 };
+                    beauty[x] = bg;
+                    dh_slice[x] = bg;
+                    alpha[x] = if cfg.transparent_bg { 0.0 } else { 1.0 };
                     row_env += bg.luminance() as f64;
                     continue;
                 }
 
                 let tri_idx = ((packed & 0xFFFF_FFFF) - 1) as usize;
                 let tri = &bvh.tris[tri_idx];
-                let (pos, interp_n, uv, tan, z_dist, front) = reconstruct_vbuf_hit(
-                    scene, tri, scene.camera.pos, ray_dir, cam_f,
+                let (pos, interp_n, uv, tan, z_dist, front, bary) = reconstruct_vbuf_hit(
+                    scene, tri, ray_origin, ray_dir, cam_f,
                 );
                 let mat = &scene.materials[tri.mat_idx as usize];
-                let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, tri.geom_normal(), interp_n, tan, uv, front);
+                let mut sp = SurfacePoint::resolve_mode(mat, &scene.textures, pos, tri.geom_normal(), interp_n, tan, crate::bsdf::texture_coords(tri, scene, bary[0], bary[1], uv), front, false);
                 let wo = (-ray_dir).normalize();
                 sp.clamp_view_normal(wo);
 
-                wp_slice[idx] = pos;
-                vz_slice[idx] = z_dist;
-                b_ref.depth[idx] = z_dist;
-                b_ref.normal[idx] = sp.shading_n;
-                b_ref.albedo[idx] = sp.base_color;
-                b_ref.roughness[idx] = sp.roughness;
-                b_ref.obj_id[idx] = scene.objects[tri.obj_idx as usize].id;
+                wp_slice[x] = pos;
+                vz_slice[x] = z_dist;
+                depth[x] = z_dist;
+                normal[x] = sp.shading_n;
+                albedo[x] = sp.base_color;
+                roughness[x] = sp.roughness;
+                obj_id[x] = scene.objects[tri.obj_idx as usize].id;
 
                 // Direct Lighting: LTC Area Lights + Sun/Point/Spot + PCSS + Shadow Terminator Bias
                 let mut direct = sp.emission;
@@ -471,17 +503,17 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
                     let bg = env.eval_dir(ray_dir);
                     if cfg.transparent_bg {
-                        b_ref.beauty[idx] = Vec3::ZERO;
-                        b_ref.alpha[idx] = (1.0 - ratio).clamp(0.0, 1.0);
+                        beauty[x] = Vec3::ZERO;
+                        alpha[x] = (1.0 - ratio).clamp(0.0, 1.0);
                     } else {
-                        b_ref.beauty[idx] = bg * ratio;
-                        b_ref.alpha[idx] = 1.0;
+                        beauty[x] = bg * ratio;
+                        alpha[x] = 1.0;
                     }
-                    dh_slice[idx] = b_ref.beauty[idx];
+                    dh_slice[x] = beauty[x];
                 } else {
                     let total = direct + ibl_total;
-                    b_ref.beauty[idx] = total;
-                    dh_slice[idx] = total;
+                    beauty[x] = total;
+                    dh_slice[x] = total;
                 }
             }
             stats.lock().unwrap().push((row_l, row_env, sh_hits, sh_tests));
@@ -517,7 +549,7 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
 }
 
 #[inline(always)]
-fn primary_ray_dir(
+fn primary_ray(
     cam: &Camera,
     px: f32,
     py: f32,
@@ -528,10 +560,17 @@ fn primary_ray_dir(
     f: Vec3,
     half_w: f32,
     half_h: f32,
-) -> Vec3 {
+) -> (Vec3, Vec3) {
     let ndc_x = 2.0 * (px / w) - 1.0 + 2.0 * cam.shift_x;
     let ndc_y = 1.0 - 2.0 * (py / h) + 2.0 * cam.shift_y;
-    (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize()
+    match cam.projection {
+        CameraProjection::Perspective => (cam.pos, (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize()),
+        CameraProjection::Orthographic { ortho_scale } => {
+            let hw = ortho_scale * 0.5;
+            let hh = hw * h / w;
+            (cam.pos + r * (ndc_x * hw) + u * (ndc_y * hh), f)
+        }
+    }
 }
 
 /// Analytic V-Buffer ray-triangle reconstruction (exact perspective-correct barycentrics & depth).
@@ -542,7 +581,7 @@ fn reconstruct_vbuf_hit(
     ray_o: Vec3,
     ray_d: Vec3,
     cam_f: Vec3,
-) -> (Vec3, Vec3, Vec2, [f32; 4], f32, bool) {
+) -> (Vec3, Vec3, Vec2, [f32; 4], f32, bool, [f32; 2]) {
     let (p0, p1, p2) = tri.positions(scene);
     let e1 = p1 - p0;
     let e2 = p2 - p0;
@@ -560,7 +599,7 @@ fn reconstruct_vbuf_hit(
     let (n, uv, tan) = tri.interp_shading(scene, u, v);
     let view_z = (pos - ray_o).dot(cam_f).max(t * 0.1);
     let front = ray_d.dot(tri.geom_normal()) <= 0.0;
-    (pos, n, uv, tan, view_z, front)
+    (pos, n, uv, tan, view_z, front, [u,v])
 }
 
 /// Evaluate analytical direct lighting (with LTC polygonal softboxes & Blender 4.5 Shadow Terminator Bias).
@@ -921,4 +960,26 @@ fn apply_selective_ssr(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    #[test]
+    fn orthographic_shading_ray_projects_back_to_its_pixel() {
+        let camera = Camera {
+            projection: CameraProjection::Orthographic { ortho_scale: 3. },
+            shift_x: 0.1,
+            shift_y: -0.2,
+            ..Camera::default()
+        };
+        let (right, up, forward) = camera.basis();
+        let (origin, dir) = primary_ray(&camera, 47.5, 9.5, 80., 40., right, up, forward, 1., 0.5);
+        for depth in [1., 4.] {
+            let (u, v, _) = camera.project_point(origin + dir * depth, 2.).unwrap();
+            assert!((u * 80. - 47.5).abs() < 1e-4);
+            assert!((v * 40. - 9.5).abs() < 1e-4);
+        }
+    }
 }

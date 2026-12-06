@@ -1,0 +1,22 @@
+[
+  {
+    "op": "move",
+    "vertices": [
+      4
+    ],
+    "offset": [
+      0.1,
+      0,
+      0
+    ]
+  },
+  {
+    "op": "island",
+    "face": "branch",
+    "channel": 0,
+    "offset": [
+      0.01,
+      0
+    ]
+  }
+]

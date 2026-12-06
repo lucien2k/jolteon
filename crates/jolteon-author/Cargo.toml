@@ -1,0 +1,23 @@
+[package]
+name = "jolteon-author"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+glam = { version = "0.33", features = ["serde"] }
+earcutr = "0.5"
+jolteon-io = { path = "../jolteon-io" }
+jolteon-cpu = { path = "../jolteon-cpu" }
+meshopt-rs = { version = "0.1.2", features = ["experimental"] }
+base64 = "0.22"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "extensions"] }
+jolteon-bvh = { path = "../jolteon-bvh" }
+jolteon-ir = { path = "../jolteon-ir" }
+uvunwrap = { version = "0.3", default-features = false }
+bevy_mikktspace = "1"
+fbxcel = { version = "0.9", features = ["writer"] }
+png = "0.18"
+font8x8 = "0.3.1"

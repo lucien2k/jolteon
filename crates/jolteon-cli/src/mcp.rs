@@ -1,26 +1,32 @@
-//! `jolteon-mcp` — `<800`-token 4-tool Model Context Protocol (JSON-RPC 2.0 over stdio) server
-//! matching `forma-mcp` and `hullyeah-mcp` conventions: `eval`, `inspect`, `tx`, `export`.
+//! Jolteon scene and native asset authoring over stdio MCP.
 
-use jolteon_cpu::loaders::{parse_json, JVal};
+use serde_json::Value;
 use jolteon_dsl::Session;
-use std::fs;
+use std::path::Path;
 use std::io::{self, BufRead, Write};
 
-/// Compact 4-tool MCP schema strictly < 800 o200k tokens total.
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run Jolteon-Pipe v0.1 scene/lighting/render script (Z-up meters; strict rolls back failed 9-invariant oracle checks). Sources: import(path,as=), box/sphere/cyl/torus/plane, studio_cyclorama. Pipe(|): mat(name,base=,metallic=,rough=,aniso=,ior=,trans=,coat=,fuzz=,irid=,emission=), place/ground/move/rot/scale, shadow_catcher, hero. Lights/Env: env(studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky,ev=,rot=), area_light/sun_light/point_light|aim(target,az=,el=,dist=), clear_lights. Cam/Render: camera(fov=,lens=,fstop=,focus=,shift=)|frame(hero,fill=,az=,el=), render(engine=realtime|fast|pt,res=,spp=,taa=,csm=,fxaa=,rt_scale=,sharpen=,tone=agx|agx_punchy|pbr_neutral|aces,denoise=atrous|fast|off,ev=,bloom=,ssr=,ssilvb=,transparent=,include_hulls=,lod=,strict=).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional .glb/.obj/.stl/.usda/.blend to load first (auto-hides Hullyeah UCX_* hulls)."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Return ~95-token photometric & spatial summary (exposure, visibility, occluders, light shares, FPS, 9-invariant status) + optional (u,v) ray probe.","inputSchema":{"type":"object","properties":{"probe_u":{"type":"number"},"probe_v":{"type":"number"}}}},{"name":"tx","description":"O(1) CoW scene state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export rendered .png, linear multi-AOV+Cryptomatte .exr, or 1-call contact sheet (turn6|4view).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"sheet":{"type":"string","enum":["none","turn6","4view"],"default":"none"}},"required":["path"]}}]}"#;
+/// Keep the full asset command reference behind on-demand help.
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run Jolteon-Pipe v0.1 scene/lighting/render script (Z-up meters; strict rolls back failed 9-invariant oracle checks). Sources: import(path relative to the input root,as=), box/sphere/cyl/torus/plane, studio_cyclorama. Pipe(|): mat(name,base=,metallic=,rough=,aniso=,ior=,trans=,coat=,fuzz=,irid=,emission=), place/ground/move/rot/scale, shadow_catcher, hero. Lights/Env: env(studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky,ev=,rot=), area_light/sun_light/point_light|aim(target,az=,el=,dist=), clear_lights. Cam/Render: camera(fov=,lens=,fstop=,focus=,shift=)|frame(hero,fill=,az=,el=), render(engine=realtime|fast|pt,res=,spp=,taa=,csm=,fxaa=,rt_scale=,sharpen=,tone=agx|agx_punchy|pbr_neutral|aces,denoise=atrous|fast|off,ev=,bloom=,ssr=,ssilvb=,transparent=,include_hulls=,lod=,strict=).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional .glb/.obj/.stl/.usda/.blend to load first, relative to the server input root (auto-hides Hullyeah UCX_* hulls)."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Return ~95-token photometric & spatial summary (exposure, visibility, occluders, light shares, FPS, 9-invariant status) + optional (u,v) ray probe.","inputSchema":{"type":"object","properties":{"probe_u":{"type":"number"},"probe_v":{"type":"number"}}}},{"name":"tx","description":"O(1) CoW scene state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export rendered .png, linear multi-AOV+Cryptomatte .exr, or 1-call contact sheet (turn6|4view).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Relative to the server output root. An existing file is kept unless the host enables overwrite."},"sheet":{"type":"string","enum":["none","turn6","4view"],"default":"none"}},"required":["path"]}},{"name":"asset","description":"Native icons, animation, rigs, wearables, meshes, UVs, baking and export. Use command \"help\" for signatures. Pass CLI arguments as separate strings relative to host roots.","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"jobs":{"type":"object","description":"Optional inline JSON documents keyed by job or spec filename."}},"required":["command"],"additionalProperties":false}}]}"#;
 
-fn main() {
+fn main() -> io::Result<()> {
+    let root = |key| {
+        let path = std::env::var_os(key).unwrap_or_else(|| ".".into());
+        jolteon_io::open_root(Path::new(&path))
+    };
+    let output = root("JOLTEON_OUTPUT_ROOT")?;
+    let overwrite = std::env::var_os("JOLTEON_OVERWRITE").as_deref() == Some(std::ffi::OsStr::new("1"));
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut session = Session::new();
+    session.input_root = Some(std::sync::Arc::new(root("JOLTEON_INPUT_ROOT")?));
 
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
-        let Ok(req) = parse_json(trimmed) else { continue };
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else { continue };
         let Some(id) = req.get("id") else { continue };
-        let id_str = json_encode_id(id);
+        let id_str = id;
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
         let resp = match method {
@@ -32,10 +38,10 @@ fn main() {
                 let params = req.get("params");
                 let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.and_then(|p| p.get("arguments"));
-                let (text, is_err) = handle_tool(&mut session, name, args);
+                let (text, is_err) = handle_tool(&mut session, name, args, &output, overwrite);
                 format!(
                     r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"content":[{{"type":"text","text":{}}}],"isError":{is_err}}}}}"#,
-                    json_escape(&text)
+                    Value::String(text)
                 )
             }
             _ => format!(r#"{{"jsonrpc":"2.0","id":{id_str},"error":{{"code":-32601,"message":"method not found"}}}}"#),
@@ -43,16 +49,21 @@ fn main() {
         let _ = writeln!(stdout, "{resp}");
         let _ = stdout.flush();
     }
+    Ok(())
 }
 
-fn handle_tool(session: &mut Session, name: &str, args: Option<&JVal>) -> (String, bool) {
+fn handle_tool(session: &mut Session, name: &str, args: Option<&Value>, output: &jolteon_io::Dir, overwrite: bool) -> (String, bool) {
     match name {
+        "asset" => match asset_call(session, args, output, overwrite) {
+            Ok(report) => (report, false),
+            Err(error) => (error, true),
+        },
         "eval" => {
             if let Some(lp) = args.and_then(|a| a.get("load_path")).and_then(|v| v.as_str()) {
                 let p = std::path::Path::new(lp);
                 let alias = p.file_stem().and_then(|s| s.to_str()).unwrap_or("hero");
                 if let Err(e) = session.load_path(alias, p) {
-                    return (format!("load_path failed: {e}"), true);
+                    return (format!("load_path failed: {e}{}", outside_root_hint(p, "JOLTEON_INPUT_ROOT")), true);
                 }
             }
             let code = args.and_then(|a| a.get("code")).and_then(|v| v.as_str()).unwrap_or("");
@@ -62,8 +73,8 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JVal>) -> (Strin
         }
         "inspect" => {
             let probe = match (
-                args.and_then(|a| a.get("probe_u")).and_then(|v| v.as_f32()),
-                args.and_then(|a| a.get("probe_v")).and_then(|v| v.as_f32()),
+                args.and_then(|a| a.get("probe_u")).and_then(|v| v.as_f64().map(|n| n as f32)),
+                args.and_then(|a| a.get("probe_v")).and_then(|v| v.as_f64().map(|n| n as f32)),
             ) {
                 (Some(u), Some(v)) => Some((u, v)),
                 _ => None,
@@ -87,49 +98,67 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JVal>) -> (Strin
             };
             let sheet = args.and_then(|a| a.get("sheet")).and_then(|v| v.as_str()).unwrap_or("none");
             let lower = path.to_ascii_lowercase();
-            let res: Result<usize, String> = if lower.ends_with(".exr") {
-                let b = session.export_exr();
-                let n = b.len();
-                fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
-            } else if sheet != "none" {
-                session.export_contact_sheet(sheet).and_then(|b| {
-                    let n = b.len();
-                    fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
-                })
-            } else {
-                session.export_png_to_path(std::path::Path::new(path))
-            };
+            let res = jolteon_io::publish_with(output, Path::new(path), overwrite, |file| {
+                if !lower.ends_with(".exr") && sheet == "none" {
+                    return session.write_png(file).map_err(io::Error::other);
+                }
+                let bytes = if lower.ends_with(".exr") { session.export_exr() }
+                    else { session.export_contact_sheet(sheet).map_err(io::Error::other)? };
+                file.write_all(&bytes)?;
+                Ok(bytes.len())
+            });
             match res {
                 Ok(n) => (format!("wrote {n} bytes to {path}"), false),
-                Err(e) => (format!("export failed: {e}"), true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (
+                    format!("export failed: '{path}' already exists; choose a new name (the host can set JOLTEON_OVERWRITE=1 to allow replacement)"),
+                    true,
+                ),
+                Err(e) => (format!("export failed: {e}{}", outside_root_hint(Path::new(path), "JOLTEON_OUTPUT_ROOT")), true),
             }
         }
         other => (format!("unknown tool '{other}'"), true),
     }
 }
 
-fn json_encode_id(v: &JVal) -> String {
-    match v {
-        JVal::Num(n) => format!("{}", *n as i64),
-        JVal::Str(s) => json_escape(s),
-        _ => "null".into(),
+/// Host roots confine MCP file access; explain refusals of absolute or escaping paths.
+fn outside_root_hint(path: &Path, variable: &str) -> String {
+    if path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+        format!(" (paths must be relative and stay inside the server root set by {variable}, default: its working directory)")
+    } else {
+        String::new()
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+fn asset_call(
+    session: &Session,
+    args: Option<&Value>,
+    output: &jolteon_io::Dir,
+    overwrite: bool,
+) -> Result<String, String> {
+    let fields = args.and_then(Value::as_object).ok_or("expected asset arguments")?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "command" | "args" | "jobs")) {
+        return Err("asset accepts only 'command', 'args' and 'jobs'".into());
+    }
+    let command = fields.get("command").and_then(Value::as_str).ok_or("expected string 'command'")?;
+    let mut argv = vec![command];
+    if let Some(values) = fields.get("args") {
+        for value in values.as_array().ok_or("expected 'args' to be an array of strings")? {
+            argv.push(value.as_str().ok_or("expected each asset argument to be a string")?);
         }
     }
-    out.push('"');
-    out
+    let jobs = fields.get("jobs")
+        .map(|value| value.as_object().ok_or("expected 'jobs' to be an object of JSON documents"))
+        .transpose()?;
+    if argv.as_slice() == ["help"] {
+        return Ok(jolteon_author::USAGE.split_once('\n').unwrap_or_default().1.to_owned());
+    }
+    let input = session.input_root.as_deref().ok_or("missing server input root")?;
+    jolteon_author::run_scoped(input, output, overwrite, &argv, jobs)
+        .map(|report| report.to_string())
+        .map_err(|error| {
+            if error == jolteon_author::USAGE {
+                return "Unknown asset command or wrong arguments. Use command 'help' for signatures.".into();
+            }
+            error.replace("pass --overwrite to replace it", "the host can set JOLTEON_OVERWRITE=1 to replace it")
+        })
 }

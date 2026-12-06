@@ -1,0 +1,16 @@
+[
+  {"op":"bone","bone":{"name":"stem","translation":[0,0,0]}},
+  {"op":"bind","bone":0},
+  {"op":"set_curve","clip":"sway","bone":0,"path":"translation","curve":{"interpolation":"STEP","keys":[
+    {"time":0,"value":[0,0,0]},
+    {"time":0.5,"value":[0.2,0,0]},
+    {"time":1,"value":[0,0,0]}]}},
+  {"op":"set_curve","clip":"sway","bone":0,"path":"rotation","curve":{"interpolation":"CUBICSPLINE","keys":[
+    {"time":0,"value":[0,0,0,1],"incoming":[0,0,0,0],"outgoing":[0,0,1.5,0]},
+    {"time":1,"value":[0,0,0,1],"incoming":[0,0,-1.5,0],"outgoing":[0,0,0,0]}]}},
+  {"op":"set_curve","clip":"sway","bone":0,"path":"scale","curve":{"interpolation":"LINEAR","keys":[
+    {"time":0,"value":[1,1,1]},
+    {"time":0.25,"value":[1,1.3,1]},
+    {"time":1,"value":[1,1,1]}]}},
+  {"op":"loop_clip","clip":"sway","enabled":true}
+]

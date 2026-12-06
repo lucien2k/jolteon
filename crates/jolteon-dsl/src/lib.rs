@@ -84,6 +84,8 @@ pub struct Session {
     history: Vec<SessionSnapshot>,
     checkpoints: BTreeMap<String, SessionSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub input_root: Option<std::sync::Arc<jolteon_io::Dir>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub base_dir: Option<std::path::PathBuf>,
 }
 
@@ -169,6 +171,8 @@ impl Session {
             cached_env: None,
             history: Vec::new(),
             checkpoints: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            input_root: None,
             #[cfg(not(target_arch = "wasm32"))]
             base_dir: None,
         }
@@ -266,11 +270,19 @@ impl Session {
         Ok(format!("loaded '{alias}' (.{ext}): {vis_cnt} visual objs, {hull_cnt} collision hulls (auto-hidden)"))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_scene(&mut self, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+        match &self.input_root {
+            Some(root) => jolteon_cpu::loaders::load_in_dir(&mut self.scene, root, path, alias),
+            None => load_scene_path(&mut self.scene, path, alias),
+        }
+    }
+
     /// Load a scene from a filesystem path (supports external `.gltf` `.bin`/`.jpg`/`.png` resources!).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_path(&mut self, alias: &str, path: &std::path::Path) -> Result<String, String> {
         self.history.push(self.snapshot());
-        let objs = load_scene_path(&mut self.scene, path, alias)?;
+        let objs = self.read_scene(path, alias)?;
         self.vars.insert(alias.to_string(), objs.clone());
         let b = self.scene.hero_bounds(self.config.include_collision_hulls, self.config.lod_level);
         if b.is_valid() && !self.scene.camera_from_asset {
@@ -475,23 +487,29 @@ impl Session {
     /// Export current scene to PNG file, automatically streaming directly to disk for >2MP resolutions.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
-        let px = self.config.width as u64 * self.config.height as u64;
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        self.write_png(&mut file)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_png(&mut self, file: &mut std::fs::File) -> Result<usize, String> {
+        use std::io::Write;
+        let px = u64::from(self.config.width) * u64::from(self.config.height);
         if px > 2_000_000 && self.last_render.is_none() {
             let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
-            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-            let writer = std::io::BufWriter::with_capacity(65_536, f);
+            let mut writer = std::io::BufWriter::with_capacity(65_536, &mut *file);
             let (_, summary) = jolteon_cpu::render_scene_streaming_png(
-                &self.scene, &bvh, &env, &self.config, writer,
+                &self.scene, &bvh, &env, &self.config, &mut writer,
             )?;
+            writer.flush().map_err(|e| e.to_string())?;
+            drop(writer);
             self.last_probe_summary = Some(summary);
-            let n = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-            return Ok(n);
+            return file.metadata().map(|m| m.len() as usize).map_err(|e| e.to_string());
         }
-        let b = self.export_png();
-        let n = b.len();
-        std::fs::write(path, b).map_err(|e| e.to_string())?;
-        Ok(n)
+        let bytes = self.export_png();
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        Ok(bytes.len())
     }
 
     pub fn export_png(&mut self) -> Vec<u8> {
@@ -581,7 +599,7 @@ impl Session {
                     } else {
                         std::path::PathBuf::from(path)
                     };
-                    let objs = load_scene_path(&mut self.scene, &resolved, &alias)?;
+                    let objs = self.read_scene(&resolved, &alias)?;
                     self.vars.insert(alias.clone(), objs.clone());
                     Ok(PipeTarget::Objects(objs))
                 }
@@ -665,14 +683,17 @@ impl Session {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let p = std::path::Path::new(preset_name);
-                            let resolved = if p.is_absolute() || p.exists() {
+                            let resolved = if self.input_root.is_some() || p.is_absolute() || p.exists() {
                                 p.to_path_buf()
                             } else if let Some(ref bd) = self.base_dir {
                                 bd.join(p)
                             } else {
                                 p.to_path_buf()
                             };
-                            let bytes = std::fs::read(&resolved)
+                            let bytes = match &self.input_root {
+                                Some(dir) => dir.read(&resolved),
+                                None => std::fs::read(&resolved),
+                            }
                                 .map_err(|e| format!("env hdr '{}': {e}", resolved.display()))?;
                             EnvPreset::Hdri(jolteon_cpu::env::load_radiance_hdr(preset_name, &bytes)?)
                         }

@@ -1,0 +1,5 @@
+[
+  {"op": "lod", "name": "Canopy_LOD1", "triangles": 3},
+  {"op": "lod", "name": "Canopy_LOD2", "triangles": 2},
+  {"op": "collision_box", "name": "UBX_Canopy_00"}
+]

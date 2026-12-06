@@ -1,0 +1,35 @@
+[
+  {
+    "op": "move",
+    "vertices": [
+      4,
+      5
+    ],
+    "offset": [
+      0,
+      0.1,
+      0
+    ]
+  },
+  {
+    "op": "seam",
+    "edge": [
+      2,
+      3
+    ],
+    "marked": true
+  },
+  {
+    "op": "unwrap",
+    "faces": [
+      "branch"
+    ],
+    "channel": 0
+  },
+  {
+    "op": "pack",
+    "channel": 0,
+    "resolution": 256,
+    "margin": 4
+  }
+]

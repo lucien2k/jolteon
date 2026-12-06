@@ -420,3 +420,30 @@ fn test_radiance_hdr_roundtrip_and_ibl_render() {
     let out = render_scene(&scene, &cfg);
     assert!(out.audit.strict_pass, "HDRI render failed strict: {:?}", out.audit.failures);
 }
+
+#[test]
+fn fast_preview_uses_the_mask_texture_channel_on_both_sides() {
+    use jolteon_ir::{Texture2D, Vec2, LOBE_ALPHA_MASK, LOBE_DOUBLE_SIDED};
+    let mut scene = Scene::default();
+    scene.textures.push(Texture2D::from_rgba8("opacity", 2, 1, vec![255,255,255,0,255,255,255,255], true));
+    let mut mat = Material::preset("clay");
+    mat.pbr.flags |= LOBE_ALPHA_MASK | LOBE_DOUBLE_SIDED;
+    mat.textures.base_color = Some(0);
+    let material = scene.add_material(mat);
+    let mut plane = jolteon_cpu::fixtures::make_plane("leaf", 2.);
+    plane.uvs.fill(Vec2::new(0.25, 0.5));
+    plane.extra_uvs.insert(1, vec![Vec2::new(0.75, 0.5); 4]);
+    let index = scene.add_mesh(plane);
+    let mut obj = SceneObject::new(1, "leaf", index);
+    obj.material_override = Some(material);
+    scene.add_object(obj);
+    let cfg = RenderConfig { width: 48, height: 48, transparent_bg: true, ..Default::default() };
+    for elevation in [-60., 60.] {
+        scene.camera.frame_aabb(scene.hero_bounds(false, 0), 0.8, 0., elevation, 1.);
+        for (channel, visible) in [(1, true), (0, false)] {
+            scene.materials[material as usize].textures.channels[0] = channel;
+            let output = render_scene(&scene, &cfg);
+            assert_eq!(output.buffers.alpha[24 * 48 + 24] > 0.5, visible);
+        }
+    }
+}

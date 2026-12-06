@@ -7,6 +7,8 @@ pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// Additional glTF TEXCOORD sets keyed by channel number.
+    pub extra_uvs: std::collections::BTreeMap<usize, Vec<Vec2>>,
     /// Optional tangent `[tx, ty, tz, handedness]` (matches glTF `TANGENT` / Hullyeah normal baking).
     pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<[u32; 3]>,

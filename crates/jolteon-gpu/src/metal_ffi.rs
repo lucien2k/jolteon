@@ -365,13 +365,13 @@ impl MetalBuffer {
     pub fn len_bytes(&self) -> usize { self.len }
 
     pub fn as_slice<T: Copy>(&self, count: usize) -> &[T] {
-        assert!(count * std::mem::size_of::<T>() <= self.len);
+        assert!(count.checked_mul(std::mem::size_of::<T>()).is_some_and(|n| n <= self.len && n <= isize::MAX as usize));
         let ptr = unsafe { msg0_ptr(self.raw, sel("contents")) } as *const T;
         unsafe { std::slice::from_raw_parts(ptr, count) }
     }
 
     pub fn as_mut_slice<T: Copy>(&mut self, count: usize) -> &mut [T] {
-        assert!(count * std::mem::size_of::<T>() <= self.len);
+        assert!(count.checked_mul(std::mem::size_of::<T>()).is_some_and(|n| n <= self.len && n <= isize::MAX as usize));
         let ptr = unsafe { msg0_ptr(self.raw, sel("contents")) } as *mut T;
         unsafe { std::slice::from_raw_parts_mut(ptr, count) }
     }

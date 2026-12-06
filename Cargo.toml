@@ -6,6 +6,8 @@ members = [
     "crates/jolteon-cpu",
     "crates/jolteon-dsl",
     "crates/jolteon-cli",
+    "crates/jolteon-author",
+    "crates/jolteon-io",
     "crates/jolteon-wasm",
     "crates/jolteon-gpu",
 ]
@@ -15,13 +17,15 @@ default-members = [
     "crates/jolteon-cpu",
     "crates/jolteon-dsl",
     "crates/jolteon-cli",
+    "crates/jolteon-author",
+    "crates/jolteon-io",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Zero-dependency pure-Rust/WASM headless EEVEE-Lite + Cycles-Lite 3D renderer for AI agents, solo or paired with forma & hullyeah."
+description = "Headless Rust renderer and native asset authoring tools."
 
 [profile.release]
 opt-level = 3
