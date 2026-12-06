@@ -76,6 +76,7 @@ pub(super) fn render(
     input: &Dir,
     src: &str,
     options: &Options<'_>,
+    weights: &crate::attributes::Weights,
     warnings: &mut Vec<Value>,
 ) -> Result<Vec<u8>> {
     let size = options.size;
@@ -89,10 +90,24 @@ pub(super) fn render(
         .as_str()
     {
         "glb" | "gltf" => {
-            loaders::load_in_dir(&mut scene, input, path, "item")?;
+            let bytes=crate::read(input,src)?;
+            let data=gltf::Gltf::from_slice_without_validation(&bytes).map_err(|e|e.to_string())?;
+            let needs_evaluation=!weights.is_empty()
+                || data.meshes().flat_map(|m|m.primitives()).any(|p|p.attributes().any(|(s,_)|matches!(s,gltf::mesh::Semantic::Weights(n) if n>0)))
+                || data.accessors().any(|a|a.sparse().is_some())
+                || data.nodes().any(|n|n.weights().or_else(||n.mesh().and_then(|m|m.weights())).is_some_and(|w|w.iter().any(|&v|v!=0.)))
+                || data.extensions_used().any(|e|matches!(e,"KHR_texture_transform"|"KHR_materials_emissive_strength"));
+            if !needs_evaluation {
+                loaders::load_in_dir(&mut scene,input,path,"item")?;
+            } else {
+                let dir=folder(input,src)?;
+                let model=crate::import::import(&bytes,&dir,"item",warnings)?;
+                let bytes=glb::export(&crate::attributes::evaluated(model,weights)?,&dir,warnings)?;
+                loaders::load_glb(&mut scene,&bytes,"item")?;
+            }
         }
         _ => {
-            let bytes = glb::export(&source(input, src)?, &folder(input, src)?, warnings)?;
+            let bytes = glb::export(&crate::attributes::evaluated(source(input, src)?,weights)?, &folder(input, src)?, warnings)?;
             loaders::load_glb(&mut scene, &bytes, "item")?;
         }
     }

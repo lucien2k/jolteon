@@ -683,6 +683,7 @@ pub fn fit(body: &Asset, body_mesh: &str, piece: &Asset, guides: &BTreeMap<Strin
         seams: Default::default(),
         weights: vec![],
         inverse_binds: rest_binds,
+        ..Mesh::default()
     };
     let mut report = vec![];
     for (c, copy) in spec.copies.iter().enumerate() {
@@ -701,6 +702,7 @@ pub fn fit(body: &Asset, body_mesh: &str, piece: &Asset, guides: &BTreeMap<Strin
                     f.vertices.reverse();
                     f.normals.reverse();
                     f.uv.iter_mut().for_each(|ch| ch.reverse());
+                    f.colors.iter_mut().for_each(|ch| ch.reverse());
                 }
                 out.faces.insert(format!("c{c}_{}_{id}", src.name), f);
             }
@@ -750,6 +752,7 @@ pub fn fit(body: &Asset, body_mesh: &str, piece: &Asset, guides: &BTreeMap<Strin
         }
     }
     let asset = Asset {
+        sockets: Default::default(),
         version: 2,
         name: piece.name.clone(),
         pivot: Vec3::ZERO,
@@ -1011,7 +1014,7 @@ mod tests {
             Vec3::new(-size, y, size),
         ];
         let vertices = if normal_up { vec![0, 3, 2, 1] } else { vec![0, 1, 2, 3] };
-        let face = Face { vertices, material: 0, uv: vec![vec![Vec2::ZERO; 4]], normals: vec![] };
+        let face = Face { vertices, material: 0, uv: vec![vec![Vec2::ZERO; 4]], normals: vec![], ..Face::default() };
         Mesh {
             name: name.into(),
             positions,
@@ -1019,11 +1022,13 @@ mod tests {
             seams: Default::default(),
             weights: vec![BTreeMap::from([(0, 1.0)]); 4],
             inverse_binds: vec![Mat4::IDENTITY],
+            ..Mesh::default()
         }
     }
 
     fn asset(meshes: Vec<Mesh>) -> Asset {
         Asset {
+            sockets: Default::default(),
             version: 2,
             name: "t".into(),
             pivot: Vec3::ZERO,
@@ -1105,12 +1110,12 @@ mod tests {
             .flat_map(|l| (0..16usize).map(move |k| (l, k)))
             .map(|(l, k)| {
                 let (a, b) = (l * 16 + k, l * 16 + (k + 1) % 16);
-                let face = Face { vertices: vec![a, b, b + 16, a + 16], material: 0, uv: vec![vec![Vec2::ZERO; 4]], normals: vec![] };
+                let face = Face { vertices: vec![a, b, b + 16, a + 16], material: 0, uv: vec![vec![Vec2::ZERO; 4]], normals: vec![], ..Face::default() };
                 (format!("f{a}"), face)
             })
             .collect();
         let weights = vec![BTreeMap::from([(bone, 1.0)]); positions.len()];
-        Mesh { name: name.into(), positions, faces, seams: Default::default(), weights, inverse_binds: vec![Mat4::IDENTITY; bones] }
+        Mesh { name: name.into(), positions, faces, seams: Default::default(), weights, inverse_binds: vec![Mat4::IDENTITY; bones], ..Mesh::default() }
     }
 
     #[test]

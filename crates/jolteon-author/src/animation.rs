@@ -97,6 +97,11 @@ impl Point {
         }
     }
 }
+pub(crate) fn rotation_distance(a: Quat, b: Quat) -> f32 {
+    let delta = (a.inverse() * b).normalize();
+    2. * delta.xyz().length().atan2(delta.w.abs())
+}
+
 pub fn vector(values: &[f32]) -> Vec4 {
     let mut v = [0.; 4];
     for (to, from) in v.iter_mut().zip(values) {
@@ -254,7 +259,7 @@ impl Curve {
     }
     // Cutting a quaternion cubic normalizes its new endpoint and changes the
     // polynomial. Subdivide just the cut span until the orientations agree.
-    fn refine_rotation_cut(
+    pub(super) fn refine_rotation_cut(
         &self,
         left: &Point,
         right: &Point,

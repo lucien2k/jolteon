@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub struct Request {
     fps: u16,
     #[serde(default)]
+    vertices: Vec<usize>,
+    #[serde(default)]
     regions: BTreeMap<String, Vec<usize>>,
 }
 
@@ -20,6 +22,11 @@ pub fn sample(asset: &Asset, name: &str, clip: &str, request: Request) -> Result
     let count = if duration == 0. { 1 } else { intervals + 1 };
     if u64::from(count) * (request.regions.len() as u64 + 1) > 1_000_000 {
         return Err("batch exceeds one million surface bounds".into());
+    }
+    if request.vertices.iter().any(|&v| v >= mesh.positions.len())
+        || u64::from(count) * request.vertices.len() as u64 > 1_000_000
+    {
+        return Err("invalid or oversized surface vertex sample".into());
     }
     for (region, vertices) in &request.regions {
         if region.is_empty()
@@ -58,10 +65,24 @@ pub fn sample(asset: &Asset, name: &str, clip: &str, request: Request) -> Result
             .iter()
             .map(|(name, ids)| (name, bounds(ids.iter().map(|&i| positions[i]))))
             .collect();
-        frames.push(
-            json!({"seconds":time,"bounds":bounds(positions.iter().copied()),
-            "signed_volume_m3":signed_volume_m3,"regions":regions}),
-        );
+        let mut row = json!({"seconds":time,"bounds":bounds(positions.iter().copied()),
+            "signed_volume_m3":signed_volume_m3,"regions":regions});
+        if !request.vertices.is_empty() {
+            row["positions"] = json!(request
+                .vertices
+                .iter()
+                .map(|&v| positions[v])
+                .collect::<Vec<_>>());
+        }
+        if !asset.sockets.is_empty() {
+            let joints = world_matrices(&animation::sample_bones(asset, clip, time, false)?);
+            row["sockets"] = json!(crate::attributes::socket_matrices(
+                asset,
+                &joints,
+                glam::Mat4::IDENTITY
+            )?);
+        }
+        frames.push(row);
     }
     Ok(
         json!({"mesh":name,"clip":clip,"fps":request.fps,"duration_seconds":duration,"frames":frames}),

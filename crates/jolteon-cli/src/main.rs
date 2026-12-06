@@ -81,14 +81,18 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "version" | "--version" | "-V" if args.len() == 1 => {
+            println!("{}", jolteon_author::version());
+            ExitCode::SUCCESS
+        }
         "asset" => {
-            if matches!(args.get(1).map(String::as_str), None | Some("--help" | "-h")) {
+            if matches!(args.get(1).map(String::as_str), None | Some("help" | "--help" | "-h")) {
                 println!("{}", jolteon_author::USAGE);
                 return ExitCode::SUCCESS;
             }
             match jolteon_author::run(&args[1..]) {
-                Ok(report) => { println!("{report}"); ExitCode::SUCCESS }
-                Err(error) => { eprintln!("{}", serde_json::json!({"error":error})); ExitCode::from(2) }
+                Ok(report) => { println!("{report}"); if report["asset"]["passed"] == false { ExitCode::from(1) } else { ExitCode::SUCCESS } }
+                Err(error) => { eprintln!("{}", serde_json::json!({"tool":jolteon_author::version(),"error":error})); ExitCode::from(2) }
             }
         }
         "spec" => {

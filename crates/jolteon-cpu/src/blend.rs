@@ -69,7 +69,14 @@ fn unwrap_blend_container(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Err("blend: invalid magic header (expected BLENDER, gzip, or zstd)".into())
 }
 
+mod attributes;
+use attributes::FileData;
+
 pub fn load_blend_sdna(scene: &mut Scene, raw_bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    load_blend_with_images(scene, raw_bytes, alias, |_| Err("external texture unavailable".into()))
+}
+
+pub fn load_blend_with_images(scene: &mut Scene, raw_bytes: &[u8], alias: &str, mut external: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Vec<usize>, String> {
     let owned = unwrap_blend_container(raw_bytes)?;
     let data = owned.as_slice();
     if data.len() < 12 || &data[0..7] != b"BLENDER" {
@@ -160,6 +167,8 @@ pub fn load_blend_sdna(scene: &mut Scene, raw_bytes: &[u8], alias: &str) -> Resu
         String::new()
     };
 
+    let file = FileData::new(&dna, &blocks, ptr_size);
+    let materials = file.materials(scene, &mut external)?;
     // Inspect Objects (`OB\0\0`) for Preflight Honesty Check + direct mesh extraction
     let mut created_objs = Vec::new();
     for blk in &blocks {
@@ -201,6 +210,15 @@ pub fn load_blend_sdna(scene: &mut Scene, raw_bytes: &[u8], alias: &str) -> Resu
             } else { Mat4::IDENTITY }
         } else { Mat4::IDENTITY };
 
+        if dna.field_offset(me_blk.sdna_nr, "attribute_storage").is_some() {
+            if let Some(mesh) = file.mesh(me_blk, &ob_name, &materials)? {
+                let index=scene.add_mesh(mesh);
+                let mut obj=SceneObject::new(0,ob_name,index);
+                obj.set_transform(obmat);
+                created_objs.push(scene.add_object(obj));
+                continue;
+            }
+        }
         // Extract vertices (classic `mvert` or Blender 4.x/5.x `vdata` CustomData `position` layer)
         let mut positions = Vec::new();
         let mut indices = Vec::new();

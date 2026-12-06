@@ -29,6 +29,8 @@ cd "$job_dir"
 
 Expected visual triangle counts are 4, 3 and 2. The separate box has 12 triangles. The editable source retains the two quads until simplification, stable face names, pivot and material slots. UV0 and UV1 retain different corner coordinates. Bark uses colour on UV0 and occlusion on UV1. The two-sided Leaves slot uses alpha masking. The FBX report identifies slots whose texture bindings travel in the GLB. [Example source and jobs](../examples/authoring)
 
+See [mesh selection, modeling, curves and collision](mesh-authoring.md) for whole-mesh edit jobs.
+
 ## Available operations
 
 | Workflow | Jolteon controls and behaviour |
@@ -243,3 +245,8 @@ Armor is placed on a rigged body and never reshaped; each worn slot hides the bo
 - `solid` names slots whose piece is a closed shape (gloves, boots). Their uncovered area is still reported, but no vertex is listed: a hand kept under a glove shows as fingers through its plates.
 - `rim` also lists hidden vertices within that many metres of a listed one. An opening such as a collar is looked into at an angle, past body whose own normal still meets the piece.
 - `deep` starts each ray from the middle of the body where it is thicker than twice `behind`, at most that far in. A piece sitting inside a heavy limb then counts as standing in for it; without this, trousers narrower than a thigh leave the thigh listed and drawn over them.
+
+
+## Asset checks, animation solving and texture transfer
+
+The CLI and MCP share the same signatures, scoped files and ordered jobs. See [lint and structural diff](asset-analysis.md), [baked animation operations](asset-motion.md) and [texture baking, channel tools and atlas](asset-textures.md). Run `jolteon version` to identify the build. Native command reports include that identity under `tool`.

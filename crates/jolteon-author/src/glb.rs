@@ -13,7 +13,7 @@ pub(crate) struct Buffer {
     pub(crate) accessors: Vec<Value>,
 }
 impl Buffer {
-    fn view(&mut self, bytes: &[u8]) -> usize {
+    pub(crate) fn view(&mut self, bytes: &[u8]) -> usize {
         while !self.bytes.len().is_multiple_of(4) {
             self.bytes.push(0)
         }
@@ -94,7 +94,9 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
         let mut material = json!({"name":mat.name,"doubleSided":mat.two_sided,"alphaMode":if mat.masked{"MASK"}else{"OPAQUE"},
             "pbrMetallicRoughness":{"baseColorFactor":mat.color,"roughnessFactor":mat.roughness,"metallicFactor":mat.metallic}});
         if mat.emissive != [0.; 3] {
-            material["emissiveFactor"] = json!(mat.emissive);
+            let strength=mat.emissive.into_iter().fold(1.,f32::max);
+            material["emissiveFactor"]=json!(mat.emissive.map(|v|v/strength));
+            if strength>1.{material["extensions"]["KHR_materials_emissive_strength"]=json!({"emissiveStrength":strength});}
         }
         for (role, b) in &mat.textures {
             let affected: Vec<_> = asset
@@ -159,6 +161,11 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
     let mut skins = Vec::new();
     for m in &asset.meshes {
         let mut prims = Vec::new();
+        let mut unreferenced=std::collections::BTreeSet::new();
+        if !m.morphs.is_empty(){
+            unreferenced.extend(0..m.positions.len());
+            for f in m.faces.values(){for v in &f.vertices{unreferenced.remove(v);}}
+        }
         for slot in 0..asset.materials.len() {
             let (mut pos, mut normals, mut uvs) =
                 (Vec::new(), Vec::new(), vec![Vec::new(); m.channels()]);
@@ -171,13 +178,18 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
                 .map(|b| b.channel);
             let surface = crate::tangent::Surface::new(m, slot, normal_uv)?;
             let mut tangents = vec![];
+            let mut colors = vec![Vec::new();m.faces.values().next().map_or(0,|f| f.colors.len())];
+            let mut targets = vec![(Vec::new(),Vec::new());m.morphs.len()];
             for (i, &(f, t)) in surface.triangles.iter().enumerate() {
                 let normal = f.normal(&m.positions);
                 for (j, c) in t.into_iter().enumerate() {
                     let tangent = surface.tangents.get(i).map(|ts| ts[j].to_array());
                     let v = f.vertices[c];
                     let n = f.normals.get(c).copied().unwrap_or(normal);
+                    let deltas: Vec<_> = m.morphs.values().map(|morph| morph.normals.get(surface.face_ids[i]).map_or(Vec3::ZERO, |ns| ns[c])).collect();
                     let key = (
+                        deltas.iter().map(|n| n.to_array().map(f32::to_bits)).collect::<Vec<_>>(),
+                        f.colors.iter().map(|ch| ch[c].to_array().map(f32::to_bits)).collect::<Vec<_>>(),
                         v,
                         n.to_array().map(f32::to_bits),
                         tangent.map(|v| v.map(f32::to_bits)),
@@ -194,6 +206,11 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
                     indices.push(next);
                     if let Some(t) = tangent {
                         tangents.extend(t);
+                    }
+                    for (dst, ch) in colors.iter_mut().zip(&f.colors) { dst.extend(ch[c].to_array()); }
+                    for (((dp,dn),morph),delta) in targets.iter_mut().zip(m.morphs.values()).zip(deltas) {
+                        dp.extend(morph.positions.get(&v).copied().unwrap_or_default().to_array());
+                        if !morph.normals.is_empty() { dn.extend(delta.to_array()); }
                     }
                     pos.extend((m.positions[v] - asset.pivot).to_array());
                     normals.extend(n.to_array());
@@ -215,12 +232,32 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
             if pos.is_empty() {
                 continue;
             }
+            // Morph targets may differ on control vertices that are currently outside the draw indices.
+            for v in std::mem::take(&mut unreferenced) {
+                pos.extend((m.positions[v]-asset.pivot).to_array());
+                normals.extend(Vec3::Y.to_array());
+                if !tangents.is_empty(){tangents.extend([1.,0.,0.,1.]);}
+                for uv in &mut uvs{uv.extend([0.,0.]);}
+                for color in &mut colors{color.extend([1.;4]);}
+                for ((dp,dn),target) in targets.iter_mut().zip(m.morphs.values()){
+                    dp.extend(target.positions.get(&v).copied().unwrap_or_default().to_array());
+                    if !target.normals.is_empty(){dn.extend([0.;3]);}
+                }
+                if let Some(w)=m.weights.get(v){
+                    let(mut js,mut ws)=([0u16;4],[0.;4]);
+                    for (j,(&b,&val)) in w.iter().enumerate(){js[j]=b as u16;ws[j]=val;}
+                    joints.extend(js);weights.extend(ws);
+                }
+            }
             let mut attrs = json!({"POSITION":buf.floats(&pos,"VEC3",3,true),"NORMAL":buf.floats(&normals,"VEC3",3,false)});
             if !tangents.is_empty() {
                 attrs["TANGENT"] = json!(buf.floats(&tangents, "VEC4", 4, false));
             }
             for (ch, uv) in uvs.iter().enumerate() {
                 attrs[format!("TEXCOORD_{ch}")] = json!(buf.floats(uv, "VEC2", 2, false))
+            }
+            for (ch,color) in colors.iter().enumerate() {
+                attrs[format!("COLOR_{ch}")] = json!(buf.floats(color,"VEC4",4,false));
             }
             if !weights.is_empty() {
                 attrs["JOINTS_0"] = json!(buf.joints(&joints));
@@ -242,6 +279,13 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
             let index = buf.accessors.len();
             buf.accessors.push(json!({"bufferView":view,"count":indices.len(),"componentType":5125,"type":"SCALAR"}));
             let mut prim = json!({"attributes":attrs,"indices":index});
+            if !targets.is_empty() {
+                prim["targets"] = json!(targets.into_iter().map(|(dp,dn)| {
+                    let mut target = json!({"POSITION":buf.floats(&dp,"VEC3",3,true)});
+                    if !dn.is_empty() { target["NORMAL"] = json!(buf.floats(&dn,"VEC3",3,false)); }
+                    target
+                }).collect::<Vec<_>>());
+            }
             if !jolteon_cpu::loaders::is_collision_hull_name(&m.name) {
                 let missing = asset.materials[slot]
                     .textures
@@ -292,7 +336,12 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
         }
         roots.push(nodes.len());
         nodes.push(node);
-        meshes.push(json!({"name":m.name,"primitives":prims}));
+        let mut obj = json!({"name":m.name,"primitives":prims});
+        if !m.morphs.is_empty() {
+            obj["extras"] = json!({"targetNames":m.morphs.keys().collect::<Vec<_>>()});
+            obj["weights"] = json!(m.morphs.keys().map(|n| m.morph_defaults.get(n).copied().unwrap_or_default()).collect::<Vec<_>>());
+        }
+        meshes.push(obj);
     }
     let base = nodes.len();
     if !asset.bones.is_empty() {
@@ -318,9 +367,23 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
             nodes.push(n);
         }
     }
+    for (name,s) in &asset.sockets {
+        let index = nodes.len();
+        let translation = if let Some(parent) = &s.parent {
+            let joint = asset.bones.iter().position(|b| &b.name == parent).ok_or("unknown socket joint")?;
+            let children = nodes[base+joint].as_object_mut().unwrap().entry("children").or_insert_with(|| json!([]));
+            children.as_array_mut().unwrap().push(json!(index));
+            s.translation
+        } else {
+            roots.push(index);
+            s.translation - asset.pivot
+        };
+        nodes.push(json!({"name":format!("SOCKET_{name}"),"extras":{"jolteonSocket":name},"translation":translation,"rotation":s.rotation,"scale":s.scale}));
+    }
     let joint_nodes = (base..base + asset.bones.len()).collect::<Vec<_>>();
     let animations = animations(asset, &joint_nodes, &mut buf);
     let mut doc = json!({"asset":{"version":"2.0","generator":"Jolteon"},"scene":0,"scenes":[{"nodes":roots}],"nodes":nodes,"meshes":meshes,"materials":materials,"buffers":[{"byteLength":buf.bytes.len()}],"bufferViews":buf.views,"accessors":buf.accessors});
+    if asset.materials.iter().any(|m|m.emissive.iter().any(|&e|e>1.)){doc["extensionsUsed"]=json!(["KHR_materials_emissive_strength"]);}
     for (key, values) in [
         ("images", images),
         ("textures", textures),

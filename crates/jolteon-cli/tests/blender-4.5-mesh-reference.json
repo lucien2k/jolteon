@@ -1,0 +1,162 @@
+{
+  "source_revision": "8cb6b388974a",
+  "box": {
+    "vertices": 8,
+    "faces": 6,
+    "triangles": 12,
+    "dimensions": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "volume": 0.9999999999999999
+  },
+  "triangulate": {
+    "vertices": 8,
+    "faces": 12,
+    "triangles": 12,
+    "dimensions": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "volume": 1.0
+  },
+  "flip": {
+    "vertices": 8,
+    "faces": 6,
+    "triangles": 12,
+    "dimensions": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "volume": -0.9999999999999999
+  },
+  "recalculate_normals": {
+    "vertices": 8,
+    "faces": 6,
+    "triangles": 12,
+    "dimensions": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "volume": 0.9999999999999999
+  },
+  "transform": {
+    "vertices": 8,
+    "faces": 6,
+    "triangles": 12,
+    "dimensions": [
+      2.0,
+      3.0,
+      4.0
+    ],
+    "volume": 24.0
+  },
+  "weld": {
+    "vertices": 8,
+    "faces": 6,
+    "triangles": 12,
+    "dimensions": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "volume": 0.9999999999999999
+  },
+  "bevel": {
+    "vertices": 24,
+    "faces": 26,
+    "triangles": 44,
+    "dimensions": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "volume": 0.9453333395322161
+  },
+  "mirror": {
+    "vertices": 16,
+    "faces": 12,
+    "triangles": 24,
+    "dimensions": [
+      3.0,
+      1.0,
+      1.0
+    ],
+    "volume": 2.0
+  },
+  "join": {
+    "vertices": 16,
+    "faces": 12,
+    "triangles": 24,
+    "dimensions": [
+      3.0,
+      1.0,
+      1.0
+    ],
+    "volume": 2.0
+  },
+  "weighted_corner": [
+    0.5773503184318542,
+    0.5773503184318542,
+    0.5773503184318542
+  ],
+  "plane": {
+    "vertices": 4,
+    "faces": 1,
+    "triangles": 2,
+    "dimensions": [
+      1.0,
+      1.0,
+      0.0
+    ],
+    "volume": 0.0
+  },
+  "cone": {
+    "vertices": 17,
+    "faces": 17,
+    "triangles": 30,
+    "dimensions": [
+      2.0,
+      2.0,
+      1.0
+    ],
+    "volume": 1.0204891267607128
+  },
+  "cylinder": {
+    "vertices": 32,
+    "faces": 18,
+    "triangles": 60,
+    "dimensions": [
+      2.0,
+      2.0,
+      1.0
+    ],
+    "volume": 3.061467380282138
+  },
+  "sphere": {
+    "vertices": 114,
+    "faces": 128,
+    "triangles": 224,
+    "dimensions": [
+      1.9999999403953552,
+      2.0,
+      2.0
+    ],
+    "volume": 3.9265957102287743
+  },
+  "torus": {
+    "vertices": 128,
+    "faces": 128,
+    "triangles": 256,
+    "dimensions": [
+      2.5,
+      2.5,
+      0.5
+    ],
+    "volume": 1.082392143477595
+  }
+}

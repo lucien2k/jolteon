@@ -15,6 +15,10 @@ pub struct Mapping {
     alignment: Quat,
     #[serde(default = "one")]
     translation_scale: f32,
+    #[serde(default)]
+    scale_by_limb: bool,
+    #[serde(default)]
+    constraints: Vec<crate::solve::Reach>,
 }
 fn identity() -> Quat {
     Quat::IDENTITY
@@ -122,10 +126,13 @@ pub fn transfer(
             let local = (parent.inverse() * global).normalize();
             let offset = parent_matrix(&src_bind, &src.bones[i])
                 .transform_vector3(posed[i].translation - src.bones[i].translation);
+            let limb_scale = if map.scale_by_limb && src.bones[i].translation.length()>1e-6 && b.parent.is_some(){
+                b.translation.length()/src.bones[i].translation.length()
+            } else {1.};
             let translation = b.translation
                 + parent_matrix(&dst_bind, b)
                     .inverse()
-                    .transform_vector3(map.alignment * offset * map.translation_scale);
+                    .transform_vector3(map.alignment * offset * map.translation_scale * limb_scale);
             let scale = b.scale * (posed[i].scale / src.bones[i].scale);
             let curves = &mut result.get_mut(&j).unwrap().curves;
             for (p, value) in [
@@ -147,5 +154,6 @@ pub fn transfer(
     if src.looping.contains(clip) {
         target.looping.insert(name.into());
     }
+    for constraint in &map.constraints {crate::solve::reach(target,name,constraint,fps)?;}
     target.validate()
 }

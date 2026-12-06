@@ -1,0 +1,129 @@
+[
+  {
+    "op": "pipe",
+    "path": [
+      [
+        0,
+        0,
+        0
+      ],
+      {
+        "point": [
+          0,
+          0,
+          1
+        ],
+        "radius": 0.24
+      },
+      {
+        "point": [
+          1.2,
+          0,
+          1
+        ],
+        "radius": 0.24
+      },
+      [
+        1.2,
+        0,
+        2
+      ]
+    ],
+    "radius": 0.1,
+    "sides": 24,
+    "steps": 12,
+    "build": {
+      "replace": true,
+      "prefix": "pipe",
+      "resolution": 1024,
+      "pixels_per_meter": 256
+    }
+  },
+  {
+    "op": "lathe",
+    "profile": [
+      [
+        0.101,
+        0
+      ],
+      [
+        0.22,
+        0
+      ],
+      [
+        0.22,
+        0.06
+      ],
+      [
+        0.101,
+        0.06
+      ]
+    ],
+    "closed": true,
+    "axis": [
+      0,
+      0,
+      1
+    ],
+    "segments": 48,
+    "build": {
+      "prefix": "flange"
+    }
+  },
+  {
+    "op": "primitive",
+    "shape": "cylinder",
+    "radius": 0.018,
+    "height": 0.016,
+    "sides": 6,
+    "build": {
+      "prefix": "bolt",
+      "matrix": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        -1,
+        0,
+        0,
+        0.165,
+        0,
+        0.068,
+        1
+      ]
+    }
+  },
+  {
+    "op": "array",
+    "select": {
+      "prefix": "bolt_"
+    },
+    "count": 8,
+    "placement": {
+      "radial": {
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "origin": [
+          0,
+          0,
+          0
+        ],
+        "degrees": 360
+      }
+    }
+  },
+  {
+    "op": "collision_decompose",
+    "max_hulls": 5,
+    "max_vertices": 128,
+    "concavity": 0.002
+  }
+]

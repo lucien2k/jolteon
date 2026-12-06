@@ -59,10 +59,11 @@ pub(crate) fn import_mapped(
 ) -> Result<Asset> {
     let file = gltf::Gltf::from_slice(bytes).map_err(|e| e.to_string())?;
     let doc = &file.document;
-    if let Some(ext) = doc.extensions_required().next() {
+    let understood=|ext:&str|matches!(ext,"KHR_texture_transform"|"KHR_materials_emissive_strength");
+    if let Some(ext) = doc.extensions_required().find(|ext|!understood(ext)) {
         return Err(format!("unsupported required extension {ext}"));
     }
-    for ext in doc.extensions_used() {
+    for ext in doc.extensions_used().filter(|ext|!understood(ext)) {
         warnings.push(json!({"code":"unsupported_extension","name":ext}));
     }
     let buffers: Vec<Vec<u8>> = doc
@@ -82,20 +83,45 @@ pub(crate) fn import_mapped(
         }
     }
     for a in doc.accessors() {
-        let v = a.view().ok_or("sparse accessors require conversion")?;
-        let stride = v.stride().unwrap_or(a.size());
-        let end = a
-            .count()
-            .checked_sub(1)
-            .and_then(|n| n.checked_mul(stride))
-            .and_then(|n| n.checked_add(a.size()))
-            .and_then(|n| n.checked_add(a.offset()));
-        if a.sparse().is_some() || stride < a.size() || end.is_none_or(|n| n > v.length()) {
-            return Err(format!("invalid or sparse accessor {}", a.index()));
+        if let Some(v) = a.view() {
+            let stride = v.stride().unwrap_or(a.size());
+            let end = a.count().checked_sub(1).and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_add(a.size())).and_then(|n| n.checked_add(a.offset()));
+            if stride < a.size() || end.is_none_or(|n| n > v.length()) {
+                return Err(format!("invalid accessor {}", a.index()));
+            }
+        } else if a.sparse().is_none() {
+            return Err(format!("accessor {} has no data", a.index()));
+        }
+        if let Some(sp) = a.sparse() {
+            warnings.push(json!({"code":"expanded_sparse_accessor","accessor":a.index(),"count":sp.count()}));
+            let ix = sp.indices();
+            let vs = sp.values();
+            let width = ix.index_type().size();
+            for (v, offset, size) in [(ix.view(), ix.offset(), width), (vs.view(), vs.offset(), a.size())] {
+                if sp.count() == 0 || sp.count() > a.count() || v.stride().is_some()
+                    || sp.count().checked_mul(size).and_then(|n| n.checked_add(offset)).is_none_or(|n| n > v.length()) {
+                    return Err(format!("invalid sparse accessor {}", a.index()));
+                }
+            }
+            let v = ix.view();
+            let start = v.offset() + ix.offset();
+            let data = &buffers[v.buffer().index()][start..start + sp.count()*width];
+            let mut previous = None;
+            for bytes in data.chunks_exact(width) {
+                let mut raw = [0u8;4];
+                raw[..width].copy_from_slice(bytes);
+                let index = u32::from_le_bytes(raw) as usize;
+                if index >= a.count() || previous.is_some_and(|p| p >= index) {
+                    return Err(format!("invalid sparse index in accessor {}", a.index()));
+                }
+                previous = Some(index);
+            }
         }
     }
     let read = |b: gltf::Buffer| Some(buffers[b.index()].as_slice());
     let mut asset = Asset {
+        sockets: Default::default(),
         version: 2,
         name: name.into(),
         pivot: Vec3::ZERO,
@@ -133,6 +159,8 @@ pub(crate) fn import_mapped(
         }
         image_names.push(key);
     }
+    let first_baked=doc.meshes().flat_map(|m|m.primitives()).flat_map(|p|p.attributes()).filter_map(|(s,_)|match s{Semantic::TexCoords(i)=>Some(i as usize+1),_=>None}).max().unwrap_or(0);
+    let mut transforms:Vec<(usize,Vec2,Vec2,f32)>=Vec::new();
     for m in doc.materials() {
         let p = m.pbr_metallic_roughness();
         let mut mat = Material {
@@ -150,6 +178,11 @@ pub(crate) fn import_mapped(
             masked: m.alpha_mode() == gltf::material::AlphaMode::Mask,
             textures: BTreeMap::new(),
         };
+        if let Some(strength)=m.emissive_strength(){
+            mat.emissive=mat.emissive.map(|v|v*strength);
+            warnings.push(json!({"code":"baked_emissive_strength","slot":mat.name,"strength":strength}));
+        }
+        let material_json=serde_json::to_value(&doc.as_json().materials[m.index().unwrap()]).map_err(|e|e.to_string())?;
         for (role, b) in [
             (
                 "color",
@@ -174,11 +207,22 @@ pub(crate) fn import_mapped(
             ),
         ] {
             if let Some((t, ch)) = b {
+                let mut channel=ch as usize;
+                let field=match role {"color"=>"/pbrMetallicRoughness/baseColorTexture","metallic_roughness"=>"/pbrMetallicRoughness/metallicRoughnessTexture","normal"=>"/normalTexture","emissive"=>"/emissiveTexture",_=>"/occlusionTexture"};
+                if let Some(ext)=material_json.pointer(field).and_then(|v|v.pointer("/extensions/KHR_texture_transform")){
+                    let vec2=|key:&str,default:Vec2|->Result<Vec2>{ext.get(key).map(|v|serde_json::from_value::<Vec2>(v.clone()).map_err(|e|e.to_string())).unwrap_or(Ok(default))};
+                    let offset=vec2("offset",Vec2::ZERO)?;let scale=vec2("scale",Vec2::ONE)?;
+                    let radians=ext.get("rotation").and_then(Value::as_f64).unwrap_or(0.) as f32;
+                    let source=ext.get("texCoord").and_then(Value::as_u64).unwrap_or(ch as u64) as usize;
+                    let transform=(source,offset,scale,radians);
+                    let i=transforms.iter().position(|v|*v==transform).unwrap_or_else(||{transforms.push(transform);transforms.len()-1});
+                    channel=first_baked+i;warnings.push(json!({"code":"baked_texture_transform","slot":mat.name,"role":role,"channel":channel}));
+                }
                 mat.textures.insert(
                     role.into(),
                     Binding {
                         path: image_names[t.source().index()].clone(),
-                        channel: ch as usize,
+                        channel,
                     },
                 );
             }
@@ -288,6 +332,18 @@ pub(crate) fn import_mapped(
         });
     }
     for n in &order {
+        if n.mesh().is_some() || joint_nodes.contains(&n.index()) { continue; }
+        let Some(name) = n.name().and_then(|n| n.strip_prefix("SOCKET_")) else { continue; };
+        let mut parent = parents[n.index()];
+        while let Some(i) = parent { if bone_map.contains_key(&i) { break; } parent = parents[i]; }
+        let matrix = parent.map_or(world[n.index()], |i| world[i].inverse() * world[n.index()]);
+        let (scale,rotation,translation) = matrix.to_scale_rotation_translation();
+        if !Mat4::from_scale_rotation_translation(scale,rotation,translation).abs_diff_eq(matrix,1e-4) { return Err(format!("socket {name} has shear")); }
+        if asset.sockets.insert(name.into(), Socket {parent:parent.map(|i| asset.bones[bone_map[&i]].name.clone()),translation,rotation,scale}).is_some() {
+            return Err(format!("duplicate socket {name}"));
+        }
+    }
+    for n in &order {
         let Some(source) = n.mesh() else { continue };
         let mut mesh = Mesh {
             name: unique_name(
@@ -301,7 +357,24 @@ pub(crate) fn import_mapped(
             weights: vec![],
             seams: BTreeSet::new(),
             inverse_binds: vec![],
+            ..Mesh::default()
         };
+        let count = source.primitives().next().map_or(0, |p| p.morph_targets().len());
+        let extras = source.extras().as_ref().map(|v| serde_json::from_str::<Value>(v.get())).transpose().map_err(|e| e.to_string())?;
+        let names = match extras.as_ref().and_then(|e| e.get("targetNames")) {
+            Some(names) => serde_json::from_value::<Vec<String>>(names.clone()).map_err(|e| e.to_string())?,
+            None => (0..count).map(|i| format!("Target_{i}")).collect(),
+        };
+        if names.len() != count || names.iter().any(String::is_empty) || names.iter().collect::<BTreeSet<_>>().len() != count {
+            return Err(format!("invalid morph target names on {}", mesh.name));
+        }
+        mesh.morphs.extend(names.iter().map(|n| (n.clone(), Morph::default())));
+        if let Some(defaults) = n.weights().or_else(|| source.weights()) {
+            if defaults.len() != count { return Err("morph weight count mismatch".into()); }
+            mesh.morph_defaults.extend(names.iter().cloned().zip(defaults.iter().copied()));
+        }
+        let uv_count = source.primitives().flat_map(|p| p.attributes()).filter_map(|(s,_)| if let Semantic::TexCoords(c) = s { Some(c as usize + 1) } else { None }).max().unwrap_or(0);
+        let color_count = source.primitives().flat_map(|p| p.attributes()).filter_map(|(s,_)| if let Semantic::Colors(c) = s { Some(c as usize + 1) } else { None }).max().unwrap_or(0);
         let mut joint_indices = vec![];
         if let Some(s) = n.skin() {
             joint_indices = s
@@ -332,6 +405,7 @@ pub(crate) fn import_mapped(
         let normal_matrix = matrix.inverse().transpose();
         let mut vertices = BTreeMap::new();
         let mut raw_vertices = Vec::new();
+        let mut raw_corners = Vec::new();
         let mut unweighted = 0usize;
         for prim in source.primitives() {
             if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -346,15 +420,14 @@ pub(crate) fn import_mapped(
                     Semantic::Positions
                         | Semantic::Normals
                         | Semantic::TexCoords(_)
-                        | Semantic::Joints(0)
-                        | Semantic::Weights(0)
+                        | Semantic::Colors(_)
+                        | Semantic::Joints(_)
+                        | Semantic::Weights(_)
                 ) {
                     warnings.push(json!({"code":"dropped_attribute","mesh":mesh.name,"attribute":format!("{s:?}")}))
                 }
             }
-            if prim.morph_targets().len() > 0 {
-                warnings.push(json!({"code":"dropped_morph_targets","mesh":mesh.name}))
-            }
+            if prim.morph_targets().len() != count { return Err("inconsistent primitive morph target count".into()); }
             let r = prim.reader(read);
             let pos: Vec<_> = r
                 .read_positions()
@@ -371,12 +444,49 @@ pub(crate) fn import_mapped(
                         .normalize_or_zero()
                 })
                 .collect();
-            let mut uv = vec![];
-            for ch in 0.. {
-                let Some(it) = r.read_tex_coords(ch) else {
-                    break;
-                };
-                uv.push(it.into_f32().map(Vec2::from).collect::<Vec<_>>());
+            let mut uv = Vec::new();
+            for ch in 0..uv_count {
+                uv.push(match r.read_tex_coords(ch as u32) {
+                    Some(it) => it.into_f32().map(Vec2::from).collect::<Vec<_>>(),
+                    None => {
+                        warnings.push(json!({"code":"filled_uv_channel","mesh":mesh.name,"primitive":prim.index(),"channel":ch}));
+                        vec![Vec2::ZERO; pos.len()]
+                    }
+                });
+            }
+            let baked:BTreeSet<_>=prim.material().index().into_iter().flat_map(|i|asset.materials[i].textures.values()).map(|b|b.channel).filter(|&c|c>=first_baked && !transforms.is_empty()).collect();
+            // Material slots may span several primitives; allocate each transformed set at the same index everywhere.
+            let mesh_baked=source.primitives().filter_map(|p|p.material().index()).flat_map(|i|asset.materials[i].textures.values()).map(|b|b.channel).filter(|&c|c>=first_baked && !transforms.is_empty()).max();
+            if let Some(last)=mesh_baked {
+                if last-first_baked>=transforms.len(){return Err("invalid transformed texture coordinate channel".into());}
+                uv.resize_with(first_baked,||vec![Vec2::ZERO;pos.len()]);
+                for (i,&(source,offset,scale,angle)) in transforms.iter().enumerate().take(last-first_baked+1){
+                    let channel=if baked.contains(&(first_baked+i)){
+                        let original=uv.get(source).filter(|_|source<uv_count).ok_or("texture transform references missing UV channel")?;
+                        let (s,c)=angle.sin_cos();original.iter().map(|p|{let p=*p*scale; offset+Vec2::new(c*p.x-s*p.y,s*p.x+c*p.y)}).collect()
+                    }else{vec![Vec2::ZERO;pos.len()]};
+                    uv.push(channel);
+                }
+            }
+            let colors: Vec<Vec<Vec4>> = (0..color_count).map(|ch| r.read_colors(ch as u32)
+                .map(|it| it.into_rgba_f32().map(Vec4::from).collect())
+                .unwrap_or_else(|| vec![Vec4::ONE;pos.len()])).collect();
+            if colors.iter().any(|c| c.len() != pos.len()) { return Err("color count mismatch".into()); }
+            let mut targets = Vec::new();
+            for (dp, dn, dt) in r.read_morph_targets() {
+                let dp: Vec<_> = dp.into_iter().flatten().map(|v| matrix.transform_vector3(Vec3::from(v))).collect();
+                let mut dn: Vec<_> = dn.into_iter().flatten().map(|v| normal_matrix.transform_vector3(Vec3::from(v))).collect();
+                if (!dp.is_empty() && dp.len() != pos.len()) || (!dn.is_empty() && (dn.len() != pos.len() || normals.len() != pos.len())) {
+                    return Err("morph attribute count mismatch".into());
+                }
+                if !dn.is_empty() {
+                    for (d, n) in dn.iter_mut().zip(r.read_normals().unwrap()) {
+                        let len = normal_matrix.transform_vector3(Vec3::from(n)).length();
+                        if len > 0. { *d /= len; }
+                    }
+                }
+                if dt.is_some() { warnings.push(json!({"code":"dropped_morph_tangents","mesh":mesh.name})); }
+                targets.push((dp,dn));
             }
             if uv.iter().any(|c| c.len() != pos.len())
                 || (!normals.is_empty() && normals.len() != pos.len())
@@ -385,17 +495,30 @@ pub(crate) fn import_mapped(
             }
             let mut weights = vec![BTreeMap::new(); pos.len()];
             if !joint_indices.is_empty() {
-                let js = r.read_joints(0).ok_or("missing skin joints")?.into_u16();
-                let ws = r.read_weights(0).ok_or("missing weights")?.into_f32();
-                if js.len() != pos.len() || ws.len() != pos.len() {
-                    return Err("skin attribute count mismatch".into());
-                }
-                for ((dst, js), ws) in weights.iter_mut().zip(js).zip(ws) {
-                    for (j, w) in js.into_iter().zip(ws) {
-                        if w > 0. {
-                            *dst.entry(*joint_indices.get(j as usize).ok_or("invalid joint")?)
-                                .or_insert(0.) += w;
+                let sets: BTreeSet<_> = prim.attributes().filter_map(|(s,_)| match s { Semantic::Weights(i)|Semantic::Joints(i) => Some(i), _=>None }).collect();
+                if !sets.contains(&0) { return Err("missing skin joints/weights".into()); }
+                for set in sets {
+                    let js = r.read_joints(set).ok_or("missing skin joints")?.into_u16();
+                    let ws = r.read_weights(set).ok_or("missing weights")?.into_f32();
+                    if js.len() != pos.len() || ws.len() != pos.len() { return Err("skin attribute count mismatch".into()); }
+                    for ((dst, js), ws) in weights.iter_mut().zip(js).zip(ws) {
+                        for (j,w) in js.into_iter().zip(ws) {
+                            if !w.is_finite() || w < 0. { return Err("invalid skin weight".into()); }
+                            if w > 0. {
+                                *dst.entry(*joint_indices.get(j as usize).ok_or("invalid joint")?).or_insert(0.) += w;
+                            }
                         }
+                    }
+                }
+                let mut truncated = 0;
+                let mut largest_discarded=0f32;
+                for dst in &mut weights {
+                    if dst.len() > 4 {
+                        let mut top: Vec<_> = dst.iter().map(|(&k,&w)| (k,w)).collect();
+                        top.sort_by(|a,b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                        largest_discarded=largest_discarded.max(top[4].1);
+                        *dst = top.into_iter().take(4).collect();
+                        truncated += 1;
                     }
                     if dst.is_empty() {
                         // Some exporters write all-zero weights for vertices outside every
@@ -406,13 +529,15 @@ pub(crate) fn import_mapped(
                         crate::blender::normalize(dst)?;
                     }
                 }
+                if truncated > 0 { warnings.push(json!({"code":"retained_four_influences","mesh":mesh.name,"vertices":truncated,"largest_discarded_weight":largest_discarded})); }
             }
             let local: Vec<_> = pos
                 .iter()
-                .zip(weights)
-                .map(|(&p, w)| {
+                .zip(weights).enumerate()
+                .map(|(raw, (&p, w))| {
                     let key = (
                         p.to_array().map(f32::to_bits),
+                        targets.iter().map(|(dp,_)| dp.get(raw).copied().unwrap_or_default().to_array().map(f32::to_bits)).collect::<Vec<_>>(),
                         w.iter()
                             .map(|(&i, &v)| (i, v.to_bits()))
                             .collect::<Vec<_>>(),
@@ -420,6 +545,11 @@ pub(crate) fn import_mapped(
                     *vertices.entry(key).or_insert_with(|| {
                         let i = mesh.positions.len();
                         mesh.positions.push(p);
+                        for (name,(dp,_)) in names.iter().zip(&targets) {
+                            if let Some(&d) = dp.get(raw).filter(|d| **d != Vec3::ZERO) {
+                                mesh.morphs.get_mut(name).unwrap().positions.insert(i,d);
+                            }
+                        }
                         if !joint_indices.is_empty() {
                             mesh.weights.push(w)
                         }
@@ -456,19 +586,26 @@ pub(crate) fn import_mapped(
                 }
             };
             let mut dropped = 0;
+            let mut corners = Vec::new();
             for (i, t) in indices.as_chunks::<3>().0.iter().enumerate() {
                 let mut ix = [t[0] as usize, t[1] as usize, t[2] as usize];
                 if matrix.determinant() < 0. {
                     ix.swap(1, 2)
                 }
                 let [a, b, c] = ix.map(|i| pos[i]);
-                if (b - a).cross(c - a).length_squared() <= 1e-24 {
+                let animated_area=targets.iter().any(|(dp,_)| {
+                    if dp.is_empty(){return false;}
+                    let [x,y,z]=ix.map(|j|pos[j]+dp[j]);
+                    (y-x).cross(z-x).length_squared()>1e-24
+                });
+                if (b - a).cross(c - a).length_squared() <= 1e-24 && !animated_area {
                     dropped += 1;
                     continue;
                 }
                 let face = Face {
                     vertices: ix.map(|i| local[i]).to_vec(),
                     material,
+                    colors: colors.iter().map(|ch| ix.map(|i| ch[i]).to_vec()).collect(),
                     uv: uv.iter().map(|u| ix.map(|i| u[i]).to_vec()).collect(),
                     normals: if normals.is_empty() {
                         vec![]
@@ -476,10 +613,19 @@ pub(crate) fn import_mapped(
                         ix.map(|i| normals[i]).to_vec()
                     },
                 };
-                mesh.faces.insert(format!("p{}_f{i}", prim.index()), face);
+                let id = format!("p{}_f{i}", prim.index());
+                for (name,(_,dn)) in names.iter().zip(&targets) {
+                    if !dn.is_empty() {
+                        let deltas = ix.map(|i| dn[i]);
+                        if deltas.iter().any(|&v| v != Vec3::ZERO) { mesh.morphs.get_mut(name).unwrap().normals.insert(id.clone(), deltas.to_vec()); }
+                    }
+                }
+                if mapping.is_some(){ corners.push((id.clone(),ix)); }
+                mesh.faces.insert(id, face);
             }
             if mapping.is_some() {
                 raw_vertices.push(local);
+                raw_corners.push(corners);
             }
             if dropped > 0 {
                 warnings.push(
@@ -496,6 +642,8 @@ pub(crate) fn import_mapped(
                 node: n.index(),
                 mesh: source.index(),
                 vertices: raw_vertices,
+                corners: raw_corners,
+                matrix,
             });
         }
         asset.meshes.push(mesh);
@@ -630,6 +778,7 @@ pub(crate) fn import_mapped(
             warnings.push(json!({"code":"dropped_clip","clip":name}));
         }
     }
+    if asset.uses_v3_features() { asset.version = 3; }
     asset.validate()?;
     Ok(asset)
 }

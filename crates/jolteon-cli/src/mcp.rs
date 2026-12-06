@@ -154,7 +154,7 @@ fn asset_call(
     }
     let input = session.input_root.as_deref().ok_or("missing server input root")?;
     jolteon_author::run_scoped(input, output, overwrite, &argv, jobs)
-        .map(|report| report.to_string())
+        .and_then(|report| if report["asset"]["passed"] == false {Err(report.to_string())} else {Ok(report.to_string())})
         .map_err(|error| {
             if error == jolteon_author::USAGE {
                 return "Unknown asset command or wrong arguments. Use command 'help' for signatures.".into();

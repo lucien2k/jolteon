@@ -20,6 +20,8 @@ pub struct Request {
     pub transforms: bool,
     #[serde(default)]
     pub crossings: Vec<Pair>,
+    #[serde(default)]
+    pub contacts: Vec<crate::solve::Contact>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -35,6 +37,7 @@ impl Request {
     pub fn renamed(&self, rename: impl Fn(&str) -> String) -> Self {
         Self {
             fps: self.fps,
+            contacts: self.contacts.iter().cloned().map(|mut c|{c.joint=rename(&c.joint);c}).collect(),
             joints: self.joints.iter().map(|j| rename(j)).collect(),
             relative_to: self.relative_to.as_deref().map(&rename),
             transforms: self.transforms,
@@ -116,6 +119,8 @@ pub struct Measurement {
     joint_order: Vec<String>,
     pub positions: BTreeMap<String, Range>,
     crossings: Vec<Value>,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    contacts: BTreeMap<String,Vec<crate::solve::Interval>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frames: Option<Vec<Value>>,
 }
@@ -134,6 +139,8 @@ fn pose(a: &Asset, clip: &str, time: f32, relative: Option<usize>) -> Result<(Ve
 
 #[derive(Default, Serialize)]
 pub struct Peak {
+    angle_degrees:f32,
+    angle_seconds:f32,
     distance_m: f32,
     seconds: f32,
 }
@@ -183,12 +190,11 @@ pub fn peak_differences(
             if !distance.is_finite() {
                 return Err(format!("nonfinite joint difference at {time}s"));
             }
-            if distance > peak.distance_m {
-                *peak = Peak {
-                    distance_m: distance,
-                    seconds: time,
-                };
-            }
+            let lq=(l*left[*i]).to_scale_rotation_translation().1.normalize();
+            let rq=(r*right[*j]).to_scale_rotation_translation().1.normalize();
+            let angle=crate::animation::rotation_distance(lq, rq).to_degrees();
+            if angle>peak.angle_degrees {peak.angle_degrees=angle;peak.angle_seconds=time;}
+            if distance > peak.distance_m {peak.distance_m=distance;peak.seconds=time;}
         }
     }
     Ok(peaks
@@ -277,6 +283,7 @@ pub fn sample(
             if request.transforms {
                 row["matrices"] = json!(matrices);
             }
+            if !a.sockets.is_empty() { row["sockets"]=json!(crate::attributes::socket_matrices(a,&m,basis)?); }
             frames.push(row);
         }
     }
@@ -296,6 +303,7 @@ pub fn sample(
         .map(|((_, _, state), pair)| state.finish(pair, a.looping.contains(clip), end))
         .collect();
     Ok(Measurement {
+        contacts: request.contacts.iter().map(|c| Ok((c.joint.clone(),crate::solve::contacts(a,clip,c,request.fps)?))).collect::<Result<_>>()?,
         clip: clip.into(),
         duration_seconds: end,
         fps: request.fps,

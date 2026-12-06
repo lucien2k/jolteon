@@ -1,4 +1,4 @@
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,8 @@ pub struct Asset {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub images: BTreeMap<String, String>,
     pub meshes: Vec<Mesh>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sockets: BTreeMap<String, Socket>,
     #[serde(default)]
     pub bones: Vec<Bone>,
     #[serde(default)]
@@ -52,7 +54,7 @@ pub struct Binding {
     pub channel: usize,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mesh {
     pub name: String,
@@ -64,9 +66,13 @@ pub struct Mesh {
     pub weights: Vec<BTreeMap<usize, f32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inverse_binds: Vec<Mat4>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub morphs: BTreeMap<String, Morph>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub morph_defaults: BTreeMap<String, f32>,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Face {
     pub vertices: Vec<usize>,
@@ -74,6 +80,30 @@ pub struct Face {
     pub uv: Vec<Vec<Vec2>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub normals: Vec<Vec3>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<Vec<Vec4>>,
+}
+
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Morph {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub positions: BTreeMap<usize, Vec3>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub normals: BTreeMap<String, Vec<Vec3>>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Socket {
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub translation: Vec3,
+    #[serde(default = "identity")]
+    pub rotation: Quat,
+    #[serde(default = "unit_scale")]
+    pub scale: Vec3,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,6 +184,37 @@ impl Face {
 }
 
 impl Mesh {
+    pub(crate) fn validate_face(
+        &self,
+        id: &str,
+        f: &Face,
+        material_count: usize,
+        channels: usize,
+        color_count: usize,
+    ) -> Result<()> {
+        let n = f.vertices.len();
+        if n < 3
+            || f.vertices.iter().collect::<BTreeSet<_>>().len() != n
+            || f.vertices.iter().any(|&v| v >= self.positions.len())
+            || f.material >= material_count
+            || f.colors.len() != color_count
+            || f.colors.iter().any(|ch| ch.len() != n || ch.iter().any(|c| !c.is_finite() || c.min_element() < 0. || c.max_element() > 1.))
+            || f.uv.len() != channels
+            || f.uv
+                .iter()
+                .any(|u| u.len() != n || u.iter().any(|p| !p.is_finite()))
+            || (!f.normals.is_empty()
+                && (f.normals.len() != n || f.normals.iter().any(|n| !n.is_normalized())))
+            || (f.normal(&self.positions) == Vec3::ZERO && !(n==3 && self.morphs.values().any(|t|{
+                let [a,b,c]=[0,1,2].map(|j| {let v=f.vertices[j];self.positions[v]+t.positions.get(&v).copied().unwrap_or_default()});
+                (b-a).cross(c-a).length_squared()>1e-24
+            })))
+        {
+            return Err(format!("invalid face {} / {id}", self.name));
+        }
+        f.triangles(&self.positions)?;
+        Ok(())
+    }
     pub fn channels(&self) -> usize {
         self.faces.values().next().map_or(0, |f| f.uv.len())
     }
@@ -176,8 +237,12 @@ impl Mesh {
 }
 
 impl Asset {
-    pub fn validate(&self) -> Result<()> {
-        if !matches!(self.version, 1 | 2) {
+    pub fn uses_v3_features(&self) -> bool {
+        !self.sockets.is_empty() || self.meshes.iter().any(|m| !m.morphs.is_empty() || m.faces.values().any(|f| !f.colors.is_empty()))
+    }
+
+    pub(super) fn validate_metadata(&self) -> Result<()> {
+        if !matches!(self.version, 1..=3) {
             return Err(format!("unsupported editable source version {}", self.version));
         }
         if self.name.is_empty()
@@ -201,16 +266,22 @@ impl Asset {
                 return Err("duplicate or empty name".into());
             }
         }
+        for (name, socket) in &self.sockets {
+            if name.is_empty() || !socket.translation.is_finite() || !socket.rotation.is_normalized() || !socket.scale.is_finite() || socket.scale.abs().min_element() == 0.
+                || socket.parent.as_ref().is_some_and(|p| !self.bones.iter().any(|b| &b.name == p)) {
+                return Err(format!("invalid socket {name}"));
+            }
+        }
         for m in &self.materials {
             if m.color
                 .iter()
-                .chain(&m.emissive)
                 .chain([&m.roughness, &m.metallic])
                 .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
             {
                 return Err(format!("invalid material factors on {}", m.name));
             }
         }
+        if self.materials.iter().any(|m|m.emissive.iter().any(|e|!e.is_finite()||*e<0.)){ return Err("invalid emissive factor".into()); }
         for (i, b) in self.bones.iter().enumerate() {
             if b.parent.is_some_and(|p| p >= i)
                 || !b.translation.is_finite()
@@ -248,52 +319,57 @@ impl Asset {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn validate_mesh(&self, m: &Mesh) -> Result<()> {
+        if m.positions.iter().any(|p| !p.is_finite()) || m.faces.is_empty() {
+            return Err(format!("invalid geometry in {}", m.name));
+        }
+        for (name, morph) in &m.morphs {
+            if name.is_empty() || morph.positions.iter().any(|(i, p)| *i >= m.positions.len() || !p.is_finite())
+                || morph.normals.iter().any(|(id, ns)| m.faces.get(id).is_none_or(|f| f.vertices.len() != ns.len()) || ns.iter().any(|n| !n.is_finite())) {
+                return Err(format!("invalid morph {name} on {}", m.name));
+            }
+        }
+        if m.morph_defaults.iter().any(|(name,w)| !m.morphs.contains_key(name) || !w.is_finite()) {
+            return Err(format!("invalid morph defaults on {}", m.name));
+        }
+        let color_count = m.faces.values().next().map_or(0, |f| f.colors.len());
+        for (id, f) in &m.faces {
+            m.validate_face(id, f, self.materials.len(), m.channels(), color_count)?;
+        }
+        if !m.seams.is_empty() {
+            let edges = m.edges();
+            if m.seams.iter().any(|e| !edges.contains_key(e)) {
+                return Err(format!("invalid seam on {}", m.name));
+            }
+        }
+        if !m.inverse_binds.is_empty()
+            && (m.inverse_binds.len() != self.bones.len()
+                || m.inverse_binds.iter().any(|m| !m.is_finite()))
+        {
+            return Err("invalid inverse bind matrices".into());
+        }
+        if !m.weights.is_empty()
+            && (m.weights.len() != m.positions.len()
+                || m.weights.iter().any(|w| {
+                    w.len() > 4
+                        || w.is_empty()
+                        || w.iter()
+                            .any(|(b, v)| *b >= self.bones.len() || !v.is_finite() || *v <= 0.)
+                        || (w.values().sum::<f32>() - 1.).abs() > 1e-5
+                }))
+        {
+            return Err(format!("invalid skin weights on {}", m.name));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_metadata()?;
         for m in &self.meshes {
-            if m.positions.iter().any(|p| !p.is_finite()) || m.faces.is_empty() {
-                return Err(format!("invalid geometry in {}", m.name));
-            }
-            for (id, f) in &m.faces {
-                let n = f.vertices.len();
-                if n < 3
-                    || f.vertices.iter().collect::<BTreeSet<_>>().len() != n
-                    || f.vertices.iter().any(|&v| v >= m.positions.len())
-                    || f.material >= self.materials.len()
-                    || f.uv.len() != m.channels()
-                    || f.uv
-                        .iter()
-                        .any(|u| u.len() != n || u.iter().any(|p| !p.is_finite()))
-                    || (!f.normals.is_empty()
-                        && (f.normals.len() != n || f.normals.iter().any(|n| !n.is_normalized())))
-                    || f.normal(&m.positions) == Vec3::ZERO
-                {
-                    return Err(format!("invalid face {} / {id}", m.name));
-                }
-                f.triangles(&m.positions)?;
-            }
-            if !m.seams.is_empty() {
-                let edges = m.edges();
-                if m.seams.iter().any(|e| !edges.contains_key(e)) {
-                    return Err(format!("invalid seam on {}", m.name));
-                }
-            }
-            if !m.inverse_binds.is_empty()
-                && (m.inverse_binds.len() != self.bones.len()
-                    || m.inverse_binds.iter().any(|m| !m.is_finite()))
-            {
-                return Err("invalid inverse bind matrices".into());
-            }
-            if !m.weights.is_empty()
-                && (m.weights.len() != m.positions.len()
-                    || m.weights.iter().any(|w| {
-                        w.len() > 4
-                            || w.is_empty()
-                            || w.iter()
-                                .any(|(b, v)| *b >= self.bones.len() || !v.is_finite() || *v <= 0.)
-                            || (w.values().sum::<f32>() - 1.).abs() > 1e-5
-                    }))
-            {
-                return Err(format!("invalid skin weights on {}", m.name));
-            }
+            self.validate_mesh(m)?;
         }
         Ok(())
     }

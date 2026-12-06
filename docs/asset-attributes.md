@@ -1,0 +1,23 @@
+# Editable mesh attributes and exchange
+
+An editable file with morph targets, sockets or color layers uses format version 3. Each mesh stores named morphs with sparse position deltas in metres and optional normal deltas keyed by face ID and corner order. Each face stores a list of RGBA color channels in corner order. Sockets use a model-space transform or a local transform relative to a named joint. Rotations use XYZW quaternions.
+
+The CLI and the MCP `asset` tool accept the same operations. Pass an operations array to `edit`. The MCP can supply that array as an inline job.
+
+```json
+[
+  {"op":"set_morph","name":"Extend","positions":{"2":[0,0.05,0]},"default":0},
+  {"op":"socket","name":"Grip","parent":"Hand","translation":[0,0.04,0]},
+  {"op":"add_color_channel","value":[0,0,0,1]},
+  {"op":"color_from","channel":0,"component":0,"source":{"height":{"axis":[0,1,0]}}}
+]
+```
+
+- `set_morph` replaces the target. `normals` maps face IDs to arrays of delta vectors. `rename_morph` takes `name` and `to`. `delete_morph` takes `name`. `morph_from_mesh` takes a target name and a mesh with matching face and vertex order. Supply `source` to read a mesh from another editable file under the input root.
+- `transfer_morph` takes the target `name`, source `mesh`, optional source file, and optional allowed `joints`. It finds the closest eligible triangle, interpolates its deformation and transports the wearable's offset with the triangle. An optional nonnegative `clearance` adds metres along the wearable's area-weighted normals at full target weight.
+- `apply_morph` bakes a `morphs` object of named weights into the rest surface. Shape targets remain editable. A render or sample applies the requested mix before skinning. `pose`, `playback` and `icon` accept `--morphs '{"Extend":0.5}'`. Use the `morphs` property in `sample-surface`, `compare`, `compare-assets`, `sequence`, `coverage` and `fit-wear` option documents. Mesh defaults supply unspecified weights. Facial weight animation is outside this format's clip model.
+- `socket` takes a name, optional parent joint and optional translation, rotation and scale. A `select` selector places the socket at the vertex centroid with +Z along the average face normal. `delete_socket` takes a name. Each `sample` and `sample-surface` frame reports socket matrices in column-major order. `sample-surface` accepts `vertices` to report the specified deformed points.
+- `playback` accepts `--attach '[{"asset":"tool.jasset","socket":"Grip"}]'`. The same array goes in the `attach` option of `sequence`, `compare`, `compare-assets` and `coverage`. Each attachment can select a single prop `mesh`. Props are rigid. Their pivots sit on the socket.
+- `add_color_channel` accepts a constant RGBA value or an existing channel to `copy`. `remove_color_channel` takes a channel index. `set_color` takes a channel, RGBA value and optional selector. `color_from` accepts a selector and a scalar field. Fields are `{"height":{"axis":[0,1,0]}}`, `{"distance":{"point":[0,0,0]}}`, `{"joint":{"name":"Hand"}}`, `"curvature"` and `{"ao":{"distance":0.1,"rays":64}}`. Height and distance normalize across the mesh. An optional component index writes one of RGBA. `checker MODEL MESH color CHANNEL OUT.png` previews corner colors.
+- GLB preserves target names, default weights, corner color sets and named socket nodes. Static FBX carries color layers and named null objects. Single-level assets parent sockets to their mesh. With an LOD group, sockets are scene-level markers because Unreal 5.8 skips non-mesh descendants of LOD groups. Interchange replaces punctuation such as periods with underscores in object names. In an Unreal import script, call `restore_socket_names(mesh, export_report_path)` from `scripts/unreal_socket_names.py` before saving to restore the exact source names on the imported sockets. `export-rig` retains reference target accessors for unedited targets and regenerates changed target data against the original draw indices.
+- `import` reads glTF, binary FBX 7.1 and newer, OBJ and STL. Import diagnostics record reduced skin influences, expanded sparse accessors, padded UVs and unsupported features. FBX uses the four largest skin influences and folds Euler rotation channels into native quaternion tracks sampled at source key times. Complex cubic channels are reported when linearized. Embedded FBX media are available in the editable document and extracted beside it. `exchange-preview` exports a renderer-evaluated static scene as GLB for material audits, including uncompressed and zstd-compressed Blender 5.1 sources. It reads stored mesh attributes, material slots, Principled inputs and image maps. Its warnings identify unapplied modifiers and shader graphs that require approximation.

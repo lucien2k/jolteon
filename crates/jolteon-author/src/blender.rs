@@ -73,6 +73,10 @@ pub fn split_edge(mesh: &mut Mesh, [a, b]: [usize; 2], factor: f32) -> Result<()
         normalize(&mut w)?;
         mesh.weights.push(w);
     }
+    for morph in mesh.morphs.values_mut() {
+        let delta = morph.positions.get(&a).copied().unwrap_or_default().lerp(morph.positions.get(&b).copied().unwrap_or_default(), factor);
+        if delta != Vec3::ZERO { morph.positions.insert(new, delta); }
+    }
     for (id, i) in sides {
         let f = mesh.faces.get_mut(&id).unwrap();
         let j = (i + 1) % f.vertices.len();
@@ -81,6 +85,14 @@ pub fn split_edge(mesh: &mut Mesh, [a, b]: [usize; 2], factor: f32) -> Result<()
         } else {
             1. - factor
         };
+        for morph in mesh.morphs.values_mut() {
+            if let Some(ns) = morph.normals.get_mut(&id) {
+                ns.insert(i + 1, ns[i].lerp(ns[j], t));
+            }
+        }
+        for colors in &mut f.colors {
+            colors.insert(i + 1, colors[i].lerp(colors[j], t));
+        }
         for channel in &mut f.uv {
             channel.insert(i + 1, channel[i].lerp(channel[j], t))
         }
@@ -108,6 +120,9 @@ pub fn extrude(mesh: &mut Mesh, id: &str, offset: Vec3) -> Result<()> {
         let old = *v;
         *v = mesh.positions.len();
         mesh.positions.push(mesh.positions[old] + offset);
+        for morph in mesh.morphs.values_mut() {
+            if let Some(delta) = morph.positions.get(&old).copied() { morph.positions.insert(*v, delta); }
+        }
         if !mesh.weights.is_empty() {
             mesh.weights.push(mesh.weights[old].clone())
         }
@@ -134,6 +149,7 @@ pub fn extrude(mesh: &mut Mesh, id: &str, offset: Vec3) -> Result<()> {
                     original.vertices[i],
                 ],
                 material: original.material,
+                colors: original.colors.iter().map(|c| vec![c[j], c[j], c[i], c[i]]).collect(),
                 uv: original
                     .uv
                     .iter()

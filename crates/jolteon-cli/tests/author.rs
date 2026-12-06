@@ -1343,9 +1343,9 @@ fn mcp_asset_calls_match_cli_reports_and_artifacts_in_host_roots() {
                 "64",
                 "--roll",
                 "-25",
-                "icône.png",
+                "nested/icons/icône.png",
             ],
-            Some("icône.png"),
+            Some("nested/icons/icône.png"),
         ),
         (
             &["edit", "asset.jasset", "Canopy", "motion.json", "edited.jasset"],
@@ -1417,3 +1417,26 @@ fn mcp_asset_calls_match_cli_reports_and_artifacts_in_host_roots() {
     }
     assert!(!output.path().join("bad.jasset").exists());
 }
+
+#[test]
+fn v2_empty_job_preserves_data_and_invalid_operation_identifies_index() {
+    let tmp = fixture();
+    let d = tmp.path();
+    let mut input = source(d, "asset.jasset");
+    input["version"] = json!(2);
+    fs::write(d.join("v2.jasset"), serde_json::to_vec(&input).unwrap()).unwrap();
+    fs::write(d.join("empty.json"), "[]").unwrap();
+    ok(d, &["edit", "v2.jasset", "Canopy", "empty.json", "copy.jasset"]);
+    let roundtrip = source(d, "copy.jasset");
+    ok(d, &["edit", "copy.jasset", "Canopy", "empty.json", "again.jasset"]);
+    assert_eq!(roundtrip, source(d, "again.jasset"));
+    assert_eq!(roundtrip["version"], 2);
+    fs::write(d.join("invalid.json"), r#"[{"op":"vertex","position":[0,0,0]},{"op":"face","id":"bad","face":{"vertices":[0,0,0],"material":0,"uv":[]}}]"#).unwrap();
+    let result = call(d, &["edit", "v2.jasset", "Canopy", "invalid.json", "invalid.jasset"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("index 1"), "{:?}", result);
+    assert!(!d.join("invalid.jasset").exists());
+}
+
+#[path = "cases/attributes.rs"]
+mod attributes;

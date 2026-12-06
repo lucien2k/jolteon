@@ -105,7 +105,14 @@ pub fn publish_with<T>(
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("expected a filename"))?;
-    let dest = root.open_dir(parent(path))?;
+    let directory = parent(path);
+    let dest = match root.open_dir(directory) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            root.create_dir_all(directory)?;
+            root.open_dir(directory)?
+        }
+        result => result?,
+    };
     if dest.symlink_metadata(name).is_ok_and(|m| m.is_symlink()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -162,4 +169,31 @@ mod tests {
         assert_eq!(resources.read_uri("literal%20name.png").unwrap(), b"x");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Publish related files under a new directory with a single rename.
+pub fn publish_directory(root:&Dir, path:&Path, assemble:impl FnOnce(&Dir)->io::Result<()>) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static SEQUENCE:AtomicU64=AtomicU64::new(0);
+    let name=path.file_name().ok_or_else(||io::Error::other("expected a directory name"))?;
+    let parent=parent(path);
+    root.create_dir_all(parent)?;
+    let dest=root.open_dir(parent)?;
+    match dest.symlink_metadata(name){
+        Ok(_)=>return Err(io::Error::new(io::ErrorKind::AlreadyExists,"package directory already exists")),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let temp=loop{
+        let candidate=format!(".jolteon-package-{}-{}",std::process::id(),SEQUENCE.fetch_add(1,Ordering::Relaxed));
+        match dest.create_dir(&candidate){
+            Ok(())=>break candidate,
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(e),
+        }
+    };
+    let staging=dest.open_dir(&temp)?;
+    let result=assemble(&staging).and_then(|()|dest.rename(&temp,&dest,name));
+    if result.is_err(){staging.remove_open_dir_all()?;}
+    result
 }

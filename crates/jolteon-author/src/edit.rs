@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    Select { name: String, select: crate::geometry::Selector },
     Move {
         vertices: Vec<usize>,
         offset: Vec3,
@@ -98,9 +99,7 @@ pub enum Edit {
         name: String,
         triangles: usize,
     },
-    CollisionBox {
-        name: String,
-    },
+
     Bone {
         bone: Bone,
     },
@@ -172,24 +171,64 @@ pub enum Edit {
         bone: Joint,
         key: Key,
     },
+    #[serde(untagged)]
+    Attributes(crate::attributes::Operation),
+    #[serde(untagged)]
+    Geometry(crate::geometry::Operation),
+    #[serde(untagged)]
+    Solve(crate::solve::Operation),
 }
 fn one() -> Vec2 {
     Vec2::ONE
 }
 
+#[cfg(test)]
 pub fn apply(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>) -> Result<Vec<Value>> {
-    let index = asset
+    apply_scoped(asset,mesh_name,ops,None)
+}
+enum Check { Local, Mesh, Metadata, Asset }
+
+pub fn apply_scoped(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>, input:Option<&jolteon_io::Dir>) -> Result<Vec<Value>> {
+    asset
         .meshes
         .iter()
         .position(|m| m.name == mesh_name)
         .ok_or("unknown mesh")?;
     let mut changes = Vec::new();
+    let mut selections = BTreeMap::new();
     let count = ops.len();
     for (i, op) in ops.into_iter().enumerate() {
-        // These edits validate only one vertex or curve and leave unrelated data intact.
-        let local_validation = matches!(op, Edit::Weight { .. } | Edit::SetCurve { .. });
+        let result = (|| -> Result<()> {
+        let index = asset.meshes.iter().position(|m| m.name == mesh_name).ok_or("unknown mesh")?;
+        // Mesh edits cannot affect other meshes. Rig, topology and geometry
+        // jobs spanning multiple objects still validate their cross-references.
+        let check = match &op {
+            Edit::Select { .. } | Edit::Weight { .. } | Edit::SetCurve { .. }
+            | Edit::Vertex { .. } => Check::Local,
+            Edit::Face { .. } if asset.meshes[index].morphs.is_empty() => Check::Local,
+            Edit::Face { .. } | Edit::DeleteFace { .. } | Edit::Move { .. }
+            | Edit::SplitEdge { .. } | Edit::Extrude { .. } | Edit::AverageIslandScale { .. }
+            | Edit::Seam { .. } | Edit::AddChannel { .. } | Edit::RemoveChannel { .. }
+            | Edit::SetUv { .. } | Edit::Assign { .. } | Edit::Normals { .. }
+            | Edit::Unwrap { .. } | Edit::Island { .. } | Edit::Pack { .. }
+            | Edit::Density { .. } | Edit::Simplify { .. } | Edit::Bind { .. }
+            | Edit::SetInverseBind { .. } => Check::Mesh,
+            Edit::Pivot { .. } | Edit::Material { .. } | Edit::DeleteClip { .. }
+            | Edit::DuplicateClip { .. } | Edit::PatchComponent { .. } | Edit::Key { .. }
+            | Edit::MoveKey { .. } | Edit::DeleteKey { .. } | Edit::TrimClip { .. }
+            | Edit::LoopClip { .. } | Edit::SetClipExtras { .. } => Check::Metadata,
+            _ => Check::Asset,
+        };
         let m = &mut asset.meshes[index];
         match op {
+            Edit::Select { name, select } => {
+                if name.is_empty() || selections.contains_key(&name){return Err("selection name is empty or already exists".into());}
+                select.resolve(m,&selections)?;
+                selections.insert(name,select);
+            }
+            Edit::Attributes(op) => changes.push(op.apply(asset,index,&selections,input)?),
+            Edit::Solve(op) => changes.push(op.apply(asset)?),
+            Edit::Geometry(op) => changes.push(op.apply(asset,index,&selections)?),
             Edit::Move { vertices, offset } => {
                 let changed: BTreeSet<_> = vertices.into_iter().collect();
                 for &i in &changed {
@@ -205,16 +244,22 @@ pub fn apply(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>) -> Result<Vec<V
             }
             Edit::Pivot { position } => asset.pivot = position,
             Edit::Face { id, face } => {
+                let template = m.faces.values().next().unwrap();
+                let single = m.faces.len() == 1 && m.faces.contains_key(&id);
+                m.validate_face(&id, &face, asset.materials.len(), if single { face.uv.len() } else { template.uv.len() }, if single { face.colors.len() } else { template.colors.len() })?;
                 // A replaced face can drop edges that carried seams.
+                for target in m.morphs.values_mut(){target.normals.remove(&id);}
                 if m.faces.insert(id, face).is_some() {
                     prune_seams(m);
                 }
             }
             Edit::DeleteFace { id } => {
                 m.faces.remove(&id).ok_or("unknown face")?;
+                for target in m.morphs.values_mut(){target.normals.remove(&id);}
                 prune_seams(m);
             }
             Edit::Vertex { position } => {
+                if !position.is_finite() { return Err("invalid vertex position".into()); }
                 m.positions.push(position);
                 if !m.weights.is_empty() {
                     m.weights.push([(0, 1.)].into())
@@ -338,10 +383,6 @@ pub fn apply(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>) -> Result<Vec<V
                 let mut lod = simplify(m, triangles)?;
                 lod.name = name;
                 asset.meshes.push(lod)
-            }
-            Edit::CollisionBox { name } => {
-                let hull = collision_box(m, name)?;
-                asset.meshes.push(hull)
             }
             Edit::Bone { bone } => crate::rig::append(asset, bone)?,
             Edit::SetRest {
@@ -490,9 +531,15 @@ pub fn apply(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>) -> Result<Vec<V
                 }
             }
         }
-        if !local_validation || i + 1 == count {
-            asset.validate()?;
+        match if i + 1 == count { Check::Asset } else { check } {
+            Check::Local => (),
+            Check::Mesh => asset.validate_mesh(&asset.meshes[index])?,
+            Check::Metadata => asset.validate_metadata()?,
+            Check::Asset => asset.validate()?,
         }
+        Ok(())
+        })();
+        result.map_err(|e| format!("operation {} (index {i}): {e}", i + 1))?;
     }
     Ok(changes)
 }
@@ -508,7 +555,7 @@ fn check_ch(m: &Mesh, ch: usize) -> Result<()> {
     }
 }
 
-fn collision_box(m: &Mesh, name: String) -> Result<Mesh> {
+pub(crate) fn collision_box(m: &Mesh, name: String) -> Result<Mesh> {
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for f in m.faces.values() {
         for &v in &f.vertices {
@@ -545,6 +592,7 @@ fn collision_box(m: &Mesh, name: String) -> Result<Mesh> {
                 vertices: v.to_vec(),
                 material: 0,
                 uv: vec![],
+                colors: vec![],
                 normals: vec![],
             },
         )
@@ -557,6 +605,7 @@ fn collision_box(m: &Mesh, name: String) -> Result<Mesh> {
         seams: BTreeSet::new(),
         weights: vec![],
         inverse_binds: vec![],
+        ..Mesh::default()
     })
 }
 
@@ -570,6 +619,7 @@ fn simplify(mesh: &Mesh, budget: usize) -> Result<Mesh> {
     }
     let mut out = mesh.clone();
     out.faces.clear();
+    for morph in out.morphs.values_mut(){morph.normals.clear();}
     out.seams.clear();
     let slots: BTreeSet<_> = mesh.faces.values().map(|f| f.material).collect();
     if budget < slots.len() {
@@ -581,10 +631,9 @@ fn simplify(mesh: &Mesh, budget: usize) -> Result<Mesh> {
         .enumerate()
         .flat_map(|(i, group)| group.into_iter().map(move |id| (id, i)))
         .collect();
-    let mut remaining = budget;
-    let mut left_total = total;
-    let nslots = slots.len();
-    for (ordinal, slot) in slots.into_iter().enumerate() {
+    let mut prepared = Vec::new();
+    let mut minimum_total = 0;
+    for slot in slots {
         let mut map = BTreeMap::new();
         let (mut corners, mut positions, mut indices) = (vec![], vec![], vec![]);
         for (id, f) in mesh.faces.iter().filter(|(_, f)| f.material == slot) {
@@ -600,9 +649,11 @@ fn simplify(mesh: &Mesh, budget: usize) -> Result<Mesh> {
                         .get(c)
                         .copied()
                         .map(|n| n.to_array().map(f32::to_bits));
-                    let i = *map.entry((v, charts[id], coords, n)).or_insert_with(|| {
+                    let colors:Vec<_>=f.colors.iter().map(|ch|ch[c].to_array().map(f32::to_bits)).collect();
+                    let deltas:Vec<_>=mesh.morphs.values().map(|target|target.normals.get(id).map_or(Vec3::ZERO,|a|a[c]).to_array().map(f32::to_bits)).collect();
+                    let i = *map.entry((v, charts[id], coords, n, colors, deltas)).or_insert_with(|| {
                         let i = corners.len() as u32;
-                        corners.push((f, c));
+                        corners.push((f,c,id));
                         positions.push(mesh.positions[v].to_array());
                         i
                     });
@@ -610,18 +661,28 @@ fn simplify(mesh: &Mesh, budget: usize) -> Result<Mesh> {
                 }
             }
         }
-        let count = indices.len() / 3;
-        let target = (remaining * count / left_total)
-            .max(1)
-            .min(remaining - (nslots - ordinal - 1))
-            .min(count);
-        remaining -= target;
-        left_total -= count;
+        // Material boundaries and disconnected cards can prevent collapses. Reserve each
+        // slot's attainable floor before distributing the remaining global triangle budget.
         let mut dst = vec![0; indices.len()];
+        let minimum = (meshopt_rs::simplify::simplify(&mut dst, &indices, &positions, 3, 1.) / 3).max(1);
+        minimum_total += minimum;
+        prepared.push((slot, corners, positions, indices, dst, minimum));
+    }
+    if minimum_total > budget {
+        return Err(format!("{} reached {minimum_total} triangles, requested {budget}; choose a larger budget or edit topology",mesh.name));
+    }
+    let mut additional = budget - minimum_total;
+    let mut available = total - minimum_total;
+    for (slot, corners, positions, indices, mut dst, minimum) in prepared {
+        let capacity = indices.len() / 3 - minimum;
+        let extra = if available == 0 { 0 } else { additional * capacity / available };
+        let target = minimum + extra;
         let len = meshopt_rs::simplify::simplify(&mut dst, &indices, &positions, target * 3, 1.);
         if len == 0 || len / 3 > target {
             return Err(format!("{} slot {slot} reached {} triangles, requested {target}; choose a larger budget or edit topology",mesh.name,len/3));
         }
+        additional -= extra;
+        available -= capacity;
         for (i, t) in dst[..len].as_chunks::<3>().0.iter().enumerate() {
             let c = [
                 corners[t[0] as usize],
@@ -629,18 +690,24 @@ fn simplify(mesh: &Mesh, budget: usize) -> Result<Mesh> {
                 corners[t[2] as usize],
             ];
             let f = Face {
-                vertices: c.map(|(f, j)| f.vertices[j]).to_vec(),
+                vertices: c.map(|(f, j, _)| f.vertices[j]).to_vec(),
                 uv: (0..mesh.channels())
-                    .map(|ch| c.map(|(f, j)| f.uv[ch][j]).to_vec())
+                    .map(|ch| c.map(|(f, j, _)| f.uv[ch][j]).to_vec())
                     .collect(),
                 material: slot,
-                normals: if c.iter().all(|(f, _)| !f.normals.is_empty()) {
-                    c.map(|(f, j)| f.normals[j]).to_vec()
+                colors: (0..c[0].0.colors.len()).map(|ch| c.map(|(f,j,_)| f.colors[ch][j]).to_vec()).collect(),
+                normals: if c.iter().all(|(f, _, _)| !f.normals.is_empty()) {
+                    c.map(|(f, j, _)| f.normals[j]).to_vec()
                 } else {
                     vec![]
                 },
             };
-            out.faces.insert(format!("s{slot}_f{i}"), f);
+            let id=format!("s{slot}_f{i}");
+            for (name,morph) in &mesh.morphs{
+                let ds=c.map(|(_,j,id)|morph.normals.get(id).map_or(Vec3::ZERO,|ns|ns[j]));
+                if ds.iter().any(|v|*v!=Vec3::ZERO){out.morphs.get_mut(name).unwrap().normals.insert(id.clone(), ds.to_vec());}
+            }
+            out.faces.insert(id, f);
         }
     }
     let edges = out.edges();

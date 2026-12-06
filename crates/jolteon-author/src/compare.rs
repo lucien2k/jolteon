@@ -236,6 +236,7 @@ pub fn compare(
     let to_right = |n: &str| options.joint_map.get(n).cloned().unwrap_or_else(|| n.to_string());
     let explicit = options.measure.is_some();
     let left = options.measure.unwrap_or_else(|| measure::Request {
+        contacts: vec![],
         fps: options.fps,
         joints: assets[0]
             .bones

@@ -5,20 +5,24 @@ use glam::Vec4;
 pub struct Surface<'a> {
     mesh: &'a Mesh,
     pub triangles: Vec<(&'a Face, [usize; 3])>,
+    pub face_ids: Vec<&'a str>,
     channel: usize,
     pub tangents: Vec<[Vec4; 3]>,
 }
 impl<'a> Surface<'a> {
     pub fn new(mesh: &'a Mesh, slot: usize, channel: Option<usize>) -> Result<Self> {
         let mut triangles = vec![];
-        for f in mesh.faces.values().filter(|f| f.material == slot) {
+        let mut face_ids = Vec::new();
+        for (id, f) in mesh.faces.iter().filter(|(_,f)| f.material == slot) {
             for t in f.triangles(&mesh.positions)? {
+                face_ids.push(id.as_str());
                 triangles.push((f, t))
             }
         }
         let mut s = Self {
             mesh,
             triangles,
+            face_ids,
             channel: channel.unwrap_or(0),
             tangents: vec![],
         };
