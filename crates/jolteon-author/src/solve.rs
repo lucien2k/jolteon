@@ -193,11 +193,7 @@ pub enum Blend {
     Additive,
 }
 fn duration(a: &Asset, clip: &str) -> Result<f32> {
-    Ok(animation::duration(
-        a.clips
-            .get(clip)
-            .ok_or_else(|| format!("unknown clip '{clip}'"))?,
-    ))
+    animation::clip_duration(a, clip)
 }
 fn timeline(a: &Asset, clip: &str, fps: u16) -> Result<Vec<f32>> {
     let end = duration(a, clip)?;
@@ -213,6 +209,14 @@ fn timeline(a: &Asset, clip: &str, fps: u16) -> Result<Vec<f32>> {
                 if i > 0 && curve.interpolation == animation::Interpolation::Step {
                     times.push(k.time.next_down());
                 }
+            }
+        }
+    }
+    for track in a.morph_tracks.get(clip).into_iter().flat_map(|meshes| meshes.values()) {
+        for (i, key) in track.keys.iter().enumerate() {
+            times.push(key.time);
+            if i > 0 && track.interpolation == animation::Interpolation::Step {
+                times.push(key.time.next_down());
             }
         }
     }
@@ -361,6 +365,9 @@ fn bake(
     }
     if name != clip {
         a.clips.insert(name.into(), a.clips[clip].clone());
+        if let Some(weights) = a.morph_tracks.get(clip).cloned() {
+            a.morph_tracks.insert(name.into(), weights);
+        }
         if a.looping.contains(clip) {
             a.looping.insert(name.into());
         }
@@ -691,13 +698,17 @@ impl Operation {
                 if !positive(window) || window <= 0. || window > end {
                     return Err("loop window outside clip".into());
                 }
+                let mut times = timeline(a, &clip, fps)?;
+                times.push(end - window);
+                times.sort_by(f32::total_cmp);
+                times.dedup();
                 let first = animation::sample_bones(a, &clip, 0., false)?;
                 let last = animation::sample_bones(a, &clip, end, false)?;
                 bake(
                     a,
                     &clip,
                     &clip,
-                    &timeline(a, &clip, fps)?,
+                    &times,
                     &all(a),
                     |_, t, p| {
                         let w = ((t - (end - window)) / window).clamp(0., 1.);
@@ -712,6 +723,7 @@ impl Operation {
                         Ok(())
                     },
                 )?;
+                morphs::close_loop(a, &clip, end, window, &times);
                 a.looping.insert(clip);
             }
             Self::MirrorClip {
@@ -789,11 +801,22 @@ impl Operation {
                 }
                 let (s, e) = interval(start, end, duration(a, &clip)?)?;
                 let other_end = duration(a, &other)?;
+                let mut times = timeline(a, &clip, fps)?;
+                if a.morph_tracks.contains_key(&clip) || a.morph_tracks.contains_key(&other) {
+                    let base_end = duration(a, &clip)?;
+                    times.extend(timeline(a, &other, fps)?.into_iter().filter(|t| *t <= base_end));
+                    times.extend([s, e]);
+                    if s > 0. { times.push(s.next_down()); }
+                    if e < base_end { times.push(e.next_up()); }
+                    times.sort_by(f32::total_cmp);
+                    times.dedup();
+                }
+                let weights = morphs::blend(a, &clip, &other, &mode, weight, s, e, &times)?;
                 bake(
                     a,
                     &clip,
                     &name,
-                    &timeline(a, &clip, fps)?,
+                    &times,
                     &all(a),
                     |a, t, p| {
                         let f = if e == s {
@@ -832,6 +855,7 @@ impl Operation {
                         Ok(())
                     },
                 )?;
+                if !weights.is_empty() { a.morph_tracks.insert(name, weights); }
             }
             Self::ReduceKeys {
                 clip,
@@ -966,6 +990,23 @@ fn warp(a: &mut Asset, clip: &str, points: &[[f32; 2]]) -> Result<()> {
         return Err("time warp needs strictly increasing [source,destination] knots from zero through the source duration".into());
     }
     let slope = |i: usize| (points[i + 1][1] - points[i][1]) / (points[i + 1][0] - points[i][0]);
+    let retime = |k: &mut Point| {
+        let left = points
+            .partition_point(|p| p[0] < k.time)
+            .saturating_sub(1)
+            .min(points.len() - 2);
+        let right = points
+            .partition_point(|p| p[0] <= k.time)
+            .saturating_sub(1)
+            .min(points.len() - 2);
+        for d in &mut k.incoming {
+            *d /= slope(left)
+        }
+        for d in &mut k.outgoing {
+            *d /= slope(right)
+        }
+        k.time = points[right][1] + (k.time - points[right][0]) * slope(right);
+    };
     for t in a.clips.get_mut(clip).unwrap() {
         for (&path, c) in &mut t.curves {
             let original = c.clone();
@@ -994,23 +1035,21 @@ fn warp(a: &mut Asset, clip: &str, points: &[[f32; 2]]) -> Result<()> {
                 }
                 c.keys = refined;
             }
-            for k in &mut c.keys {
-                let left = points
-                    .partition_point(|p| p[0] < k.time)
-                    .saturating_sub(1)
-                    .min(points.len() - 2);
-                let right = points
-                    .partition_point(|p| p[0] <= k.time)
-                    .saturating_sub(1)
-                    .min(points.len() - 2);
-                for d in &mut k.incoming {
-                    *d /= slope(left)
+            c.keys.iter_mut().for_each(&retime);
+        }
+    }
+    if let Some(tracks) = a.morph_tracks.get_mut(clip) {
+        for track in tracks.values_mut() {
+            let mut keys = track.keys.clone();
+            for &[time, _] in &points[1..points.len()-1] {
+                if time > track.keys[0].time && time < track.keys.last().unwrap().time {
+                    if let Err(index) = keys.binary_search_by(|key| key.time.total_cmp(&time)) {
+                        keys.insert(index, track.point_at(time));
+                    }
                 }
-                for d in &mut k.outgoing {
-                    *d /= slope(right)
-                }
-                k.time = points[right][1] + (k.time - points[right][0]) * slope(right);
             }
+            keys.iter_mut().for_each(&retime);
+            track.keys = keys;
         }
     }
     if let Some(extra) = a.clip_extras.get_mut(clip).and_then(Value::as_object_mut) {
@@ -1023,6 +1062,8 @@ fn warp(a: &mut Asset, clip: &str, points: &[[f32; 2]]) -> Result<()> {
     }
     Ok(())
 }
+
+mod morphs;
 
 #[cfg(test)]
 mod tests;

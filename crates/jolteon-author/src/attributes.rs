@@ -42,10 +42,23 @@ pub fn deform(mesh: &mut Mesh, weights: &Weights) {
     }
 }
 
+fn validate_overrides(asset: &Asset, weights: &Weights) -> Result<()> {
+    for (name, weight) in weights {
+        if !weight.is_finite() || !asset.meshes.iter().any(|m| m.morphs.contains_key(name)) {
+            return Err(format!("unknown morph or nonfinite weight '{name}'"));
+        }
+    }
+    Ok(())
+}
+
 pub fn evaluated(mut asset: Asset, weights: &Weights) -> Result<Asset> {
-    for (n, w) in weights {
-        if !w.is_finite() || !asset.meshes.iter().any(|m| m.morphs.contains_key(n)) {
-            return Err(format!("unknown morph or nonfinite weight '{n}'"));
+    validate_overrides(&asset, weights)?;
+    // A static preview has baked geometry. Drop only animations with no joint channels.
+    for name in std::mem::take(&mut asset.morph_tracks).into_keys() {
+        if asset.clips.get(&name).is_some_and(Vec::is_empty) {
+            asset.clips.remove(&name);
+            asset.looping.remove(&name);
+            asset.clip_extras.remove(&name);
         }
     }
     for mesh in &mut asset.meshes {
@@ -54,6 +67,46 @@ pub fn evaluated(mut asset: Asset, weights: &Weights) -> Result<Asset> {
         mesh.morph_defaults.clear();
     }
     Ok(asset)
+}
+
+fn animated(mut owner: Asset, weights: &Weights) -> Result<Asset> {
+    validate_overrides(&owner, weights)?;
+    for mesh in &mut owner.meshes {
+        for (name, &w) in weights {
+            if mesh.morphs.contains_key(name) {
+                mesh.morph_defaults.insert(name.clone(), w);
+            }
+        }
+    }
+    // Explicit overrides win over keyed channels, including during a cubic segment.
+    // Keep the original key times so overriding a face never shortens the clip.
+    for tracks in owner.morph_tracks.values_mut() {
+        for track in tracks.values_mut() {
+            for (column, name) in track.targets.iter().enumerate() {
+                if let Some(&w) = weights.get(name) {
+                    for key in &mut track.keys {
+                        key.value[column] = w;
+                        if let Some(t) = key.incoming.get_mut(column) {
+                            *t = 0.;
+                        }
+                        if let Some(t) = key.outgoing.get_mut(column) {
+                            *t = 0.;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(owner)
+}
+
+pub fn animated_piece(asset: Asset, weights: &Weights) -> Result<Asset> {
+    let shared = weights
+        .iter()
+        .filter(|(n, _)| asset.meshes.iter().any(|m| m.morphs.contains_key(*n)))
+        .map(|(n, w)| (n.clone(), *w))
+        .collect();
+    animated(asset, &shared)
 }
 
 pub fn evaluated_piece(asset: Asset, weights: &Weights) -> Result<Asset> {
@@ -195,6 +248,10 @@ impl Operation {
                 }
             }
             Self::DeleteMorph { name } => {
+                if asset.morph_tracks.values().filter_map(|tracks| tracks.get(&m.name))
+                    .any(|track| track.targets.contains(&name)) {
+                    return Err(format!("morph '{name}' is animated; update or delete its weight curve first"));
+                }
                 m.morphs.remove(&name).ok_or("unknown morph")?;
                 m.morph_defaults.remove(&name);
             }
@@ -203,6 +260,11 @@ impl Operation {
                     return Err("morph name already exists".into());
                 }
                 let target = m.morphs.remove(&name).ok_or("unknown morph")?;
+                for track in asset.morph_tracks.values_mut().filter_map(|tracks| tracks.get_mut(&m.name)) {
+                    if let Some(target) = track.targets.iter_mut().find(|target| **target == name) {
+                        target.clone_from(&to);
+                    }
+                }
                 m.morphs.insert(to.clone(), target);
                 if let Some(w) = m.morph_defaults.remove(&name) {
                     m.morph_defaults.insert(to, w);
@@ -478,7 +540,21 @@ impl Evaluation {
     }
 
     pub fn asset(&self, input: &jolteon_io::Dir, path: &str, target: &str) -> Result<Asset> {
-        let mut owner = evaluated(crate::source(input, path)?, &self.morphs)?;
+        let owner = evaluated(crate::source(input, path)?, &self.morphs)?;
+        self.attach_to(input, target, owner)
+    }
+
+    pub fn animated_asset(
+        &self,
+        input: &jolteon_io::Dir,
+        path: &str,
+        target: &str,
+    ) -> Result<Asset> {
+        let owner = animated(crate::source(input, path)?, &self.morphs)?;
+        self.attach_to(input, target, owner)
+    }
+
+    fn attach_to(&self, input: &jolteon_io::Dir, target: &str, mut owner: Asset) -> Result<Asset> {
         if self.attach.is_empty() {
             return Ok(owner);
         }

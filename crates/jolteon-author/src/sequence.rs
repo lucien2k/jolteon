@@ -50,12 +50,7 @@ pub fn render(
     let mut total = 0.0_f64;
     let mut offset = glam::Vec3::ZERO;
     for name in &options.clips {
-        let duration = animation::duration(
-            asset
-                .clips
-                .get(name)
-                .ok_or_else(|| format!("unknown clip '{name}'"))?,
-        );
+        let duration = animation::clip_duration(asset, name)?;
         spans.push((total, duration, name, offset));
         total += f64::from(duration);
         if let Some(value) = asset

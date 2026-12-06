@@ -1,5 +1,5 @@
 //! Bake model-space rest-relative joint rotations onto a destination rig.
-use crate::animation::{duration, sample_bones, Interpolation, Point, Property, Track};
+use crate::animation::{clip_duration, sample_bones, Interpolation, Point, Property, Track};
 use crate::model::{Asset, Bone, Result};
 use glam::{Mat4, Quat};
 use serde::Deserialize;
@@ -79,7 +79,7 @@ pub fn transfer(
             json!({"code":"unmapped_animated_joint","clip":clip,"joint":src.bones[t.bone].name}),
         );
     }
-    let end = duration(tracks);
+    let end = clip_duration(src, clip)?;
     let frames = crate::playback::frame_count(end, fps)?;
     let mut times: Vec<f32> = (0..frames).map(|i| i as f32 / f32::from(fps)).collect();
     times.push(end);
@@ -151,6 +151,15 @@ pub fn transfer(
     target
         .clips
         .insert(name.into(), result.into_values().collect());
+    if let Some(meshes) = src.morph_tracks.get(clip) {
+        for (mesh, track) in meshes {
+            if target.meshes.iter().any(|m| m.name == *mesh && track.targets.iter().all(|n| m.morphs.contains_key(n))) {
+                target.morph_tracks.entry(name.into()).or_default().insert(mesh.clone(), track.clone());
+            } else {
+                warnings.push(json!({"code":"unmapped_morph_curve","clip":clip,"mesh":mesh,"targets":track.targets}));
+            }
+        }
+    }
     if src.looping.contains(clip) {
         target.looping.insert(name.into());
     }

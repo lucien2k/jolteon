@@ -761,6 +761,7 @@ pub fn fit(body: &Asset, body_mesh: &str, piece: &Asset, guides: &BTreeMap<Strin
         meshes: vec![out],
         bones: rest_bones,
         clips: Default::default(),
+        morph_tracks: Default::default(),
         clip_extras: Default::default(),
         looping: Default::default(),
     };
@@ -826,12 +827,32 @@ fn tilt() -> f32 {
     20.0
 }
 
-fn posed_positions(body: &Asset, mesh: &Mesh, clip: &str, time: f32) -> Result<Vec<Vec3>> {
-    if clip.is_empty() {
-        return Ok(mesh.positions.clone());
+fn posed_positions(
+    body: &Asset,
+    owner: &Asset,
+    mesh: &Mesh,
+    clip: &str,
+    time: f32,
+) -> Result<Vec<Vec3>> {
+    let weights = if !clip.is_empty() && owner.clips.contains_key(clip) {
+        crate::animation::sample_weights(owner, &mesh.name, clip, time, true)?
+    } else {
+        mesh.morph_defaults.clone()
+    };
+    let mut positions = crate::surface::morphed_positions(mesh, &weights);
+    if !clip.is_empty() {
+        let matrices = crate::skin_matrices(body, mesh, clip, time, true)?;
+        for (p, influences) in positions.iter_mut().zip(&mesh.weights) {
+            if influences.keys().any(|&joint| joint >= matrices.len()) {
+                return Err(format!(
+                    "piece '{}' references a joint outside the body rig",
+                    mesh.name
+                ));
+            }
+            *p = crate::skinned_position(*p, influences, &matrices);
+        }
     }
-    let matrices = crate::skin_matrices(body, mesh, clip, time, true)?;
-    Ok(mesh.positions.iter().zip(&mesh.weights).map(|(p, w)| crate::skinned_position(*p, w, &matrices)).collect())
+    Ok(positions)
 }
 
 fn vec(v: Vec3) -> ir::Vec3 {
@@ -852,7 +873,7 @@ pub fn coverage(body: &Asset, body_mesh: &str, pieces: &[Asset], spec: &Coverage
     let mut results = vec![];
     let mut exposed = std::collections::BTreeSet::new();
     for (clip, time) in &poses {
-        let body_pos = posed_positions(body, bm, clip, *time)?;
+        let body_pos = posed_positions(body, body, bm, clip, *time)?;
         let mut normal = vec![Vec3::ZERO; body_pos.len()];
         let mut area = vec![0f32; body_pos.len()];
         for t in &tris {
@@ -883,7 +904,7 @@ pub fn coverage(body: &Asset, body_mesh: &str, pieces: &[Asset], spec: &Coverage
         let mut geometry = ir::Mesh::default();
         for piece in pieces {
             for m in &piece.meshes {
-                let pos = posed_positions(body, m, clip, *time)?;
+                let pos = posed_positions(body, piece, m, clip, *time)?;
                 for f in m.faces.values() {
                     for t in f.triangles(&pos)? {
                         let idx = geometry.positions.len() as u32;
@@ -1037,6 +1058,7 @@ mod tests {
             meshes,
             bones: vec![Bone { name: "Root".into(), parent: None, translation: Vec3::ZERO, rotation: glam::Quat::IDENTITY, scale: Vec3::ONE }],
             clips: Default::default(),
+            morph_tracks: Default::default(),
             clip_extras: Default::default(),
             looping: Default::default(),
         }

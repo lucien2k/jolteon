@@ -121,6 +121,7 @@ pub(crate) fn import_mapped(
     }
     let read = |b: gltf::Buffer| Some(buffers[b.index()].as_slice());
     let mut asset = Asset {
+        morph_tracks: Default::default(),
         sockets: Default::default(),
         version: 2,
         name: name.into(),
@@ -343,6 +344,7 @@ pub(crate) fn import_mapped(
             return Err(format!("duplicate socket {name}"));
         }
     }
+    let mut morph_nodes = BTreeMap::new();
     for n in &order {
         let Some(source) = n.mesh() else { continue };
         let mut mesh = Mesh {
@@ -659,6 +661,9 @@ pub(crate) fn import_mapped(
                 matrix,
             });
         }
+        if !names.is_empty() {
+            morph_nodes.insert(n.index(), (mesh.name.clone(), names));
+        }
         asset.meshes.push(mesh);
     }
     for anim in doc.animations() {
@@ -667,18 +672,74 @@ pub(crate) fn import_mapped(
             .map(str::to_string)
             .unwrap_or_else(|| format!("Clip_{}", anim.index()));
         let mut tracks: BTreeMap<usize, Track> = BTreeMap::new();
+        let mut morph_tracks = BTreeMap::new();
         for c in anim.channels() {
             let node = c.target().node();
             let i = node.index();
-            let Some(&bone) = bone_map.get(&i) else {
-                warnings.push(json!({"code":"unsupported_animation_channel","clip":name,"node":i}));
-                continue;
-            };
             let reader = c.reader(read);
             let times: Vec<_> = reader
                 .read_inputs()
                 .ok_or("missing animation times")?
                 .collect();
+            let interpolation = match c.sampler().interpolation() {
+                gltf::animation::Interpolation::Step => Interpolation::Step,
+                gltf::animation::Interpolation::Linear => Interpolation::Linear,
+                gltf::animation::Interpolation::CubicSpline => Interpolation::Cubic,
+            };
+            let stride = if interpolation == Interpolation::Cubic {
+                3
+            } else {
+                1
+            };
+            if c.target().property() == gltf::animation::Property::MorphTargetWeights {
+                let Some((mesh, targets)) = morph_nodes.get(&i) else {
+                    if seen.contains(&i) {
+                        return Err(format!(
+                            "{name}: weight channel on node {i} has no morph targets"
+                        ));
+                    }
+                    warnings.push(json!({"code":"unsupported_animation_channel","clip":name,"node":i}));
+                    continue;
+                };
+                let Some(ReadOutputs::MorphTargetWeights(weights)) = reader.read_outputs() else {
+                    return Err(format!("{name}: invalid morph weight output"));
+                };
+                let weights: Vec<_> = weights.into_f32().collect();
+                let width = targets.len();
+                let block = width.checked_mul(stride).ok_or("morph channel too wide")?;
+                if times.len().checked_mul(block) != Some(weights.len()) {
+                    return Err(format!("{name}: morph weight key/value count mismatch"));
+                }
+                let keys = times
+                    .into_iter()
+                    .zip(weights.chunks_exact(block))
+                    .map(|(time, values)| {
+                        if interpolation == Interpolation::Cubic {
+                            Point {
+                                time,
+                                incoming: values[..width].to_vec(),
+                                value: values[width..2 * width].to_vec(),
+                                outgoing: values[2 * width..].to_vec(),
+                            }
+                        } else {
+                            Point::new(time, values.to_vec())
+                        }
+                    })
+                    .collect();
+                let track = MorphWeightTrack {
+                    targets: targets.clone(),
+                    interpolation,
+                    keys,
+                };
+                if morph_tracks.insert(mesh.clone(), track).is_some() {
+                    return Err(format!("{name}: duplicate weights channel on {mesh}"));
+                }
+                continue;
+            }
+            let Some(&bone) = bone_map.get(&i) else {
+                warnings.push(json!({"code":"unsupported_animation_channel","clip":name,"node":i}));
+                continue;
+            };
             let (path, values): (Property, Vec<Vec4>) =
                 match reader.read_outputs().ok_or("missing animation values")? {
                     ReadOutputs::Translations(v) => (
@@ -700,16 +761,6 @@ pub(crate) fn import_mapped(
                         continue;
                     }
                 };
-            let interpolation = match c.sampler().interpolation() {
-                gltf::animation::Interpolation::Step => Interpolation::Step,
-                gltf::animation::Interpolation::Linear => Interpolation::Linear,
-                gltf::animation::Interpolation::CubicSpline => Interpolation::Cubic,
-            };
-            let stride = if interpolation == Interpolation::Cubic {
-                3
-            } else {
-                1
-            };
             if times.len().checked_mul(stride) != Some(values.len()) {
                 return Err(format!("{name}: animation key/value count mismatch"));
             }
@@ -770,7 +821,7 @@ pub(crate) fn import_mapped(
             }
         }
         let tracks: Vec<_> = tracks.into_values().collect();
-        if !tracks.is_empty() {
+        if !tracks.is_empty() || !morph_tracks.is_empty() {
             // Exporters often reuse one take name (e.g. `mixamo.com`) for every clip.
             let unique = unique_name(Some(&name), String::new, anim.index(), |n| {
                 asset.clips.contains_key(n)
@@ -785,6 +836,9 @@ pub(crate) fn import_mapped(
                     asset.looping.insert(name.clone());
                 }
                 asset.clip_extras.insert(name.clone(), extras);
+            }
+            if !morph_tracks.is_empty() {
+                asset.morph_tracks.insert(name.clone(), morph_tracks);
             }
             asset.clips.insert(name, tracks);
         } else {

@@ -29,6 +29,7 @@ fn asset(name: &str) -> Asset {
         images: Default::default(),
         bones: Vec::new(),
         clips: Default::default(),
+        morph_tracks: Default::default(),
         clip_extras: Default::default(),
         looping: Default::default(),
         sockets: Default::default(),

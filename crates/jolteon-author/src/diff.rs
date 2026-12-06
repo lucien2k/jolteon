@@ -112,7 +112,7 @@ pub fn diff(left: &Asset, ld: &ResourceDir, right: &Asset, rd: &ResourceDir) -> 
             .map(|(n, t)| {
                 Ok((
                     n.clone(),
-                    content(&(t, a.clip_extras.get(n), a.looping.contains(n)))?,
+                    content(&(t, a.morph_tracks.get(n), a.clip_extras.get(n), a.looping.contains(n)))?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()

@@ -381,7 +381,10 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
         nodes.push(json!({"name":format!("SOCKET_{name}"),"extras":{"jolteonSocket":name},"translation":translation,"rotation":s.rotation,"scale":s.scale}));
     }
     let joint_nodes = (base..base + asset.bones.len()).collect::<Vec<_>>();
-    let animations = animations(asset, &joint_nodes, &mut buf);
+    let morph_nodes = asset.meshes.iter().enumerate().map(|(node, mesh)| {
+        (mesh.name.clone(), (node, mesh.morphs.keys().cloned().collect()))
+    }).collect();
+    let animations = animations(asset, &joint_nodes, &morph_nodes, &mut buf)?;
     let mut doc = json!({"asset":{"version":"2.0","generator":"Jolteon"},"scene":0,"scenes":[{"nodes":roots}],"nodes":nodes,"meshes":meshes,"materials":materials,"buffers":[{"byteLength":buf.bytes.len()}],"bufferViews":buf.views,"accessors":buf.accessors});
     if asset.materials.iter().any(|m|m.emissive.iter().any(|&e|e>1.)){doc["extensionsUsed"]=json!(["KHR_materials_emissive_strength"]);}
     for (key, values) in [
@@ -397,7 +400,14 @@ pub fn export(asset: &Asset, dir: &ResourceDir, warnings: &mut Vec<Value>) -> Re
     encode(&doc, buf.bytes)
 }
 
-pub(crate) fn animations(asset: &Asset, node_ids: &[usize], buf: &mut Buffer) -> Vec<Value> {
+pub(crate) type MorphNodes = BTreeMap<String, (usize, Vec<String>)>;
+
+pub(crate) fn animations(
+    asset: &Asset,
+    node_ids: &[usize],
+    morph_nodes: &MorphNodes,
+    buf: &mut Buffer,
+) -> Result<Vec<Value>> {
     let mut animations = Vec::new();
     for (name, tracks) in &asset.clips {
         let (mut samplers, mut channels) = (Vec::new(), Vec::new());
@@ -437,6 +447,58 @@ pub(crate) fn animations(asset: &Asset, node_ids: &[usize], buf: &mut Buffer) ->
                 );
             }
         }
+        if let Some(by_mesh) = asset.morph_tracks.get(name) {
+            for (mesh_name, track) in by_mesh {
+                let (node, target_names) = morph_nodes
+                    .get(mesh_name)
+                    .ok_or_else(|| format!("{name}: unknown animated mesh {mesh_name}"))?;
+                let mesh = asset
+                    .meshes
+                    .iter()
+                    .find(|m| &m.name == mesh_name)
+                    .ok_or("missing animated mesh")?;
+                let mapping: Vec<_> = target_names
+                    .iter()
+                    .map(|target| {
+                        (
+                            track.targets.iter().position(|t| t == target),
+                            mesh.morph_defaults.get(target).copied().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let times: Vec<_> = track.keys.iter().map(|k| k.time).collect();
+                let input = buf.floats(&times, "SCALAR", 1, true);
+                let mut values = Vec::new();
+                for key in &track.keys {
+                    if track.interpolation == Interpolation::Cubic {
+                        values.extend(
+                            mapping
+                                .iter()
+                                .map(|(index, _)| index.map_or(0., |i| key.incoming[i])),
+                        );
+                    }
+                    values.extend(
+                        mapping
+                            .iter()
+                            .map(|(index, default)| index.map_or(*default, |i| key.value[i])),
+                    );
+                    if track.interpolation == Interpolation::Cubic {
+                        values.extend(
+                            mapping
+                                .iter()
+                                .map(|(index, _)| index.map_or(0., |i| key.outgoing[i])),
+                        );
+                    }
+                }
+                let output = buf.floats(&values, "SCALAR", 1, false);
+                channels.push(
+                    json!({"sampler":samplers.len(),"target":{"node":node,"path":"weights"}}),
+                );
+                samplers.push(
+                    json!({"input":input,"output":output,"interpolation":track.interpolation}),
+                );
+            }
+        }
         let mut animation = json!({"name":name,"channels":channels,"samplers":samplers});
         if let Some(extras) = asset.clip_extras.get(name) {
             animation["extras"] = extras.clone();
@@ -446,7 +508,7 @@ pub(crate) fn animations(asset: &Asset, node_ids: &[usize], buf: &mut Buffer) ->
         }
         animations.push(animation);
     }
-    animations
+    Ok(animations)
 }
 
 pub(crate) fn encode(doc: &Value, mut bytes: Vec<u8>) -> Result<Vec<u8>> {

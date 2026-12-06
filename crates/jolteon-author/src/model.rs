@@ -23,9 +23,67 @@ pub struct Asset {
     #[serde(default)]
     pub clips: BTreeMap<String, Vec<Track>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub morph_tracks: BTreeMap<String, BTreeMap<String, MorphWeightTrack>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clip_extras: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub looping: BTreeSet<String>,
+}
+
+/// A glTF weight channel on one mesh node. Key components follow the named target order.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MorphWeightTrack {
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub interpolation: crate::animation::Interpolation,
+    pub keys: Vec<crate::animation::Point>,
+}
+
+impl MorphWeightTrack {
+    fn validate(&self, mesh: &Mesh) -> Result<()> {
+        use crate::animation::Interpolation;
+        let width = self.targets.len();
+        if width == 0
+            || self.targets.iter().collect::<BTreeSet<_>>().len() != width
+            || self
+                .targets
+                .iter()
+                .any(|name| !mesh.morphs.contains_key(name))
+        {
+            return Err("expected distinct morph target names present on the mesh".into());
+        }
+        let cubic = self.interpolation == Interpolation::Cubic;
+        if self.keys.is_empty()
+            || (cubic && self.keys.len() < 2)
+            || self
+                .keys
+                .windows(2)
+                .any(|pair| pair[0].time >= pair[1].time)
+        {
+            return Err("invalid morph key count or order".into());
+        }
+        let valid = |v: &[f32]| v.len() == width && v.iter().all(|n| n.is_finite());
+        for key in &self.keys {
+            if !key.time.is_finite()
+                || key.time < 0.
+                || !valid(&key.value)
+                || [&key.incoming, &key.outgoing].iter().any(|v| {
+                    if cubic {
+                        !valid(v)
+                    } else {
+                        !v.is_empty()
+                    }
+                })
+            {
+                return Err(format!(
+                    "invalid morph weight key or tangent at {}",
+                    key.time
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -304,9 +362,18 @@ impl Asset {
         if self.looping.iter().any(|n| !self.clips.contains_key(n)) {
             return Err("unknown looping clip".into());
         }
+        for (clip, meshes) in &self.morph_tracks {
+            if !self.clips.contains_key(clip) || meshes.is_empty() {
+                return Err(format!("missing clip or empty morph tracks for '{clip}'"));
+            }
+            for (name, track) in meshes {
+                let mesh = crate::mesh(self, name)?;
+                track.validate(mesh).map_err(|e| format!("{clip} / {name}: {e}"))?;
+            }
+        }
         for (name, tracks) in &self.clips {
             let mut targets = BTreeSet::new();
-            if name.is_empty() || tracks.is_empty() {
+            if name.is_empty() || (tracks.is_empty() && !self.morph_tracks.contains_key(name)) {
                 return Err("empty animation clip".into());
             }
             for t in tracks {

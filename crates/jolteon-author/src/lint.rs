@@ -203,7 +203,7 @@ fn measure(
         | "loop_angle_seam"
         | "unknown_joint_tracks" => {
             for (clip, tracks) in &a.clips {
-                let end = animation::duration(tracks);
+                let end = animation::clip_duration(a, clip)?;
                 if name == "duration" {
                     put(clip, end as f64);
                     continue;

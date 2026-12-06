@@ -1,5 +1,5 @@
 //! Joint channels keep independent glTF timelines and derivatives in units per second.
-use crate::model::{Asset, Bone, Key, Result};
+use crate::model::{Asset, Bone, Key, MorphWeightTrack, Result};
 use glam::{Quat, Vec4};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -418,14 +418,137 @@ pub fn duration(tracks: &[Track]) -> f32 {
         .map(|k| k.time)
         .fold(0., f32::max)
 }
-pub fn sample_bones(a: &Asset, clip: &str, time: f32, wrap: bool) -> Result<Vec<Bone>> {
-    let tracks = a.clips.get(clip).ok_or("unknown clip")?;
-    let end = duration(tracks);
-    let time = if wrap && end > 0. && a.looping.contains(clip) {
+pub fn clip_duration(asset: &Asset, clip: &str) -> Result<f32> {
+    let bones = asset
+        .clips
+        .get(clip)
+        .ok_or_else(|| format!("unknown clip '{clip}'"))?;
+    let end = asset
+        .morph_tracks
+        .get(clip)
+        .into_iter()
+        .flat_map(|tracks| tracks.values())
+        .filter_map(|track| track.keys.last())
+        .map(|p| p.time)
+        .fold(duration(bones), f32::max);
+    Ok(end)
+}
+
+fn clip_time(asset: &Asset, clip: &str, time: f32, wrap: bool) -> Result<f32> {
+    if !time.is_finite() {
+        return Err("nonfinite clip time".into());
+    }
+    let end = clip_duration(asset, clip)?;
+    Ok(if wrap && end > 0. && asset.looping.contains(clip) {
         time.rem_euclid(end)
     } else {
         time
-    };
+    })
+}
+
+impl MorphWeightTrack {
+    // glTF morph channels have variable width, including more than four targets.
+    pub(crate) fn point_at(&self, time: f32) -> Point {
+        let end = self.keys.partition_point(|k| k.time <= time);
+        let a = &self.keys[end.saturating_sub(1)];
+        if a.time == time {
+            return a.clone();
+        }
+        let mut key = Point::new(time, a.value.clone());
+        if self.interpolation == Interpolation::Cubic {
+            key.incoming = vec![0.; a.value.len()];
+            key.outgoing = vec![0.; a.value.len()];
+        }
+        if end == 0 || end == self.keys.len() || self.interpolation == Interpolation::Step {
+            return key;
+        }
+        let b = &self.keys[end];
+        let dt = b.time - a.time;
+        let u = (time - a.time) / dt;
+        for (i, value) in key.value.iter_mut().enumerate() {
+            let (left, right) = (a.value[i], b.value[i]);
+            if self.interpolation == Interpolation::Linear {
+                *value = left * (1. - u) + right * u;
+            } else {
+                let (m, n) = (a.outgoing[i], b.incoming[i]);
+                let u2 = u * u;
+                let u3 = u2 * u;
+                *value = left * (2. * u3 - 3. * u2 + 1.)
+                    + right * (-2. * u3 + 3. * u2)
+                    + m * (dt * (u3 - 2. * u2 + u))
+                    + n * (dt * (u3 - u2));
+                let derivative = (left - right) * ((6. * u2 - 6. * u) / dt)
+                    + m * (3. * u2 - 4. * u + 1.)
+                    + n * (3. * u2 - 2. * u);
+                key.incoming[i] = derivative;
+                key.outgoing[i] = derivative;
+            }
+        }
+        key
+    }
+
+    fn trim(&mut self, start: f32, end: f32) {
+        let first_time = self.keys[0].time;
+        let last_time = self.keys.last().unwrap().time;
+        let mut keys = vec![self.point_at(start)];
+        keys.extend(
+            self.keys
+                .iter()
+                .filter(|k| start < k.time && k.time < end)
+                .cloned(),
+        );
+        keys.push(self.point_at(end));
+        for key in &mut keys {
+            if key.time == first_time && start < first_time {
+                key.incoming.fill(0.);
+            }
+            if key.time == last_time && end > last_time {
+                key.outgoing.fill(0.);
+            }
+            key.time -= start;
+        }
+        self.keys = keys;
+    }
+}
+
+pub fn sample_weights(
+    asset: &Asset,
+    name: &str,
+    clip: &str,
+    time: f32,
+    wrap: bool,
+) -> Result<BTreeMap<String, f32>> {
+    let time = clip_time(asset, clip, time, wrap)?;
+    let mesh = crate::mesh(asset, name)?;
+    let mut weights = mesh
+        .morphs
+        .keys()
+        .map(|n| {
+            (
+                n.clone(),
+                mesh.morph_defaults.get(n).copied().unwrap_or_default(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if let Some(track) = asset
+        .morph_tracks
+        .get(clip)
+        .and_then(|tracks| tracks.get(name))
+    {
+        weights.extend(
+            track
+                .targets
+                .iter()
+                .cloned()
+                .zip(track.point_at(time).value),
+        );
+    }
+    Ok(weights)
+}
+
+pub fn sample_bones(a: &Asset, clip: &str, time: f32, wrap: bool) -> Result<Vec<Bone>> {
+    let time = clip_time(a, clip, time, wrap)?;
+    let tracks = &a.clips[clip];
     let mut bones = a.bones.clone();
     for track in tracks {
         track.apply(&mut bones[track.bone], time)?
@@ -492,7 +615,7 @@ pub fn edit_time(
     }
     t.curves.retain(|_, c| !c.keys.is_empty());
     tracks.retain(|t| !t.curves.is_empty());
-    if tracks.is_empty() {
+    if tracks.is_empty() && !a.morph_tracks.contains_key(clip) {
         a.clips.remove(clip);
         a.clip_extras.remove(clip);
         a.looping.remove(clip);
@@ -500,18 +623,23 @@ pub fn edit_time(
     Ok(())
 }
 pub fn trim(a: &mut Asset, clip: &str, start: f32, end: f32) -> Result<()> {
-    let tracks = a.clips.get_mut(clip).ok_or("unknown clip")?;
     if !start.is_finite()
         || !end.is_finite()
         || start < 0.
         || start >= end
-        || end > duration(tracks)
+        || end > clip_duration(a, clip)?
     {
         return Err("trim interval outside clip".into());
     }
+    let tracks = a.clips.get_mut(clip).ok_or("unknown clip")?;
     for t in tracks {
         for (&p, c) in &mut t.curves {
             c.trim(p, start, end)?
+        }
+    }
+    if let Some(weights) = a.morph_tracks.get_mut(clip) {
+        for track in weights.values_mut() {
+            track.trim(start, end);
         }
     }
     a.looping.remove(clip);
@@ -521,6 +649,86 @@ pub fn trim(a: &mut Asset, clip: &str, start: f32, end: f32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn morph_curves_preserve_wide_channels_cubic_tangents_and_trim() {
+        let mut track = MorphWeightTrack {
+            targets: (0..6).map(|i| format!("t{i}")).collect(),
+            interpolation: Interpolation::Cubic,
+            keys: vec![
+                Point {
+                    time: 1.,
+                    value: vec![0.; 6],
+                    incoming: vec![8.; 6],
+                    outgoing: vec![0.; 6],
+                },
+                Point {
+                    time: 3.,
+                    value: vec![1.; 6],
+                    incoming: vec![0.; 6],
+                    outgoing: vec![6.; 6],
+                },
+            ],
+        };
+        let middle = track.point_at(2.);
+        assert_eq!(middle.value, vec![0.5; 6]);
+        assert_eq!(middle.incoming, vec![0.75; 6]);
+        assert_eq!(middle.outgoing, middle.incoming);
+        let mut clipped = track.clone();
+        clipped.trim(1.25, 2.75);
+        for i in 0..=12 {
+            let t = i as f32 / 8.;
+            let expected = track.point_at(t + 1.25);
+            let actual = clipped.point_at(t);
+            assert!((actual.value[5] - expected.value[5]).abs() < 1.0e-5);
+            assert!((actual.outgoing[5] - expected.outgoing[5]).abs() < 1.0e-5);
+        }
+        let mut extended = track.clone();
+        extended.trim(0., 4.);
+        assert_eq!(extended.point_at(0.5).value, vec![0.; 6]);
+        assert_eq!(extended.point_at(3.5).value, vec![1.; 6]);
+        track.interpolation = Interpolation::Step;
+        assert_eq!(track.point_at(2.5).value, vec![0.; 6]);
+        assert_eq!(track.point_at(3.).value, vec![1.; 6]);
+        track.interpolation = Interpolation::Linear;
+        track.keys[0].value[5] = -2.;
+        assert_eq!(track.point_at(2.).value[5], -0.5);
+    }
+
+    #[test]
+    fn mixed_clip_uses_shared_clock_and_preserves_face_after_last_joint_key() {
+        let mut a:Asset=serde_json::from_value(serde_json::json!({
+            "name":"Mask","version":3,"materials":[{"name":"White"}],
+            "meshes":[{"name":"Face","positions":[[0,0,0],[1,0,0],[0,1,0]],
+                "faces":{"f":{"vertices":[0,1,2],"uv":[],"material":0}},
+                "weights":[{"0":1},{"0":1},{"0":1}],"morphs":{"Smile":{"positions":{"2":[1,0,0]}}}}],
+            "bones":[{"name":"Root","translation":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]}],
+            "clips":{"wave":[{"bone":0,"curves":{"scale":{"keys":[{"time":0.5,"value":[2,1,1]}]}}}]},
+            "looping":["wave"],"clip_extras":{"wave":{"label":"test"}},
+            "morph_tracks":{"wave":{"Face":{"targets":["Smile"],"keys":[{"time":0,"value":[0]},{"time":2,"value":[1]}]}}}
+        })).unwrap();
+        a.validate().unwrap();
+        assert_eq!(clip_duration(&a, "wave").unwrap(), 2.);
+        for t in [1., 3.] {
+            let pose = crate::posed(&a, "Face", "wave", t, true).unwrap();
+            assert_eq!(pose.meshes[0].positions[2], glam::Vec3::new(1., 1., 0.));
+        }
+        edit_time(&mut a, "wave", 0, None, 0.5, None).unwrap();
+        assert!(a.clips["wave"].is_empty());
+        assert!(a.looping.contains("wave"));
+        assert!(a.clip_extras.contains_key("wave"));
+        a.validate().unwrap();
+        trim(&mut a, "wave", 0.5, 1.5).unwrap();
+        assert_eq!(clip_duration(&a, "wave").unwrap(), 1.);
+        assert_eq!(
+            sample_weights(&a, "Face", "wave", 0., false).unwrap()["Smile"],
+            0.25
+        );
+        assert_eq!(
+            sample_weights(&a, "Face", "wave", 1., false).unwrap()["Smile"],
+            0.75
+        );
+    }
 
     #[test]
     fn cubic_rotation_trim_preserves_orientation_between_keys() {

@@ -138,6 +138,11 @@ pub enum Edit {
         clip: String,
         extras: Value,
     },
+    SetMorphCurve {
+        clip: String,
+        curve: MorphWeightTrack,
+    },
+    DeleteMorphCurve { clip: String },
     SetCurve {
         clip: String,
         bone: Joint,
@@ -381,6 +386,11 @@ pub fn apply_scoped(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>, input:Op
             Edit::Simplify { triangles } => *m = simplify(m, triangles)?,
             Edit::Lod { name, triangles } => {
                 let mut lod = simplify(m, triangles)?;
+                for tracks in asset.morph_tracks.values_mut() {
+                    if let Some(track) = tracks.get(mesh_name).cloned() {
+                        tracks.insert(name.clone(), track);
+                    }
+                }
                 lod.name = name;
                 asset.meshes.push(lod)
             }
@@ -433,6 +443,7 @@ pub fn apply_scoped(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>, input:Op
                     .remove(&clip)
                     .ok_or_else(|| format!("unknown clip '{clip}'"))?;
                 asset.clip_extras.remove(&clip);
+                asset.morph_tracks.remove(&clip);
                 asset.looping.remove(&clip);
             }
             Edit::DuplicateClip { source, clip } => {
@@ -446,6 +457,9 @@ pub fn apply_scoped(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>, input:Op
                     .clone();
                 if let Some(extras) = asset.clip_extras.get(&source).cloned() {
                     asset.clip_extras.insert(clip.clone(), extras);
+                }
+                if let Some(curves) = asset.morph_tracks.get(&source).cloned() {
+                    asset.morph_tracks.insert(clip.clone(), curves);
                 }
                 asset.clips.insert(clip.clone(), tracks);
                 let looping = asset.looping.contains(&source);
@@ -485,6 +499,24 @@ pub fn apply_scoped(asset: &mut Asset, mesh_name: &str, ops: Vec<Edit>, input:Op
                     return Err("use loop_clip to edit jolteonLoop".into());
                 }
                 asset.clip_extras.insert(clip, extras);
+            }
+            Edit::SetMorphCurve { clip, curve } => {
+                asset.clips.entry(clip.clone()).or_default();
+                asset.morph_tracks.entry(clip.clone()).or_default().insert(mesh_name.into(), curve);
+                changes.push(json!({"op":"set_morph_curve","clip":clip,"mesh":mesh_name}));
+            }
+            Edit::DeleteMorphCurve { clip } => {
+                let tracks = asset.morph_tracks.get_mut(&clip).ok_or("unknown morph curve")?;
+                tracks.remove(mesh_name).ok_or("unknown morph curve on mesh")?;
+                if tracks.is_empty() {
+                    asset.morph_tracks.remove(&clip);
+                    if asset.clips[&clip].is_empty() {
+                        asset.clips.remove(&clip);
+                        asset.clip_extras.remove(&clip);
+                        asset.looping.remove(&clip);
+                    }
+                }
+                changes.push(json!({"op":"delete_morph_curve","clip":clip,"mesh":mesh_name}));
             }
             Edit::SetCurve {
                 clip,

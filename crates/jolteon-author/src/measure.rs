@@ -1,4 +1,4 @@
-//! Sample authored joint transforms, including the exact clip endpoint, without wrapping.
+//! Sample authored joint transforms and morph weights, including the exact clip endpoint, without wrapping.
 use crate::{
     animation::{self, Axis},
     model::*,
@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub fps: u16,
+    #[serde(default)]
     pub joints: Vec<String>,
+    #[serde(default)]
+    pub morphs: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub relative_to: Option<String>,
     #[serde(default)]
@@ -37,7 +40,16 @@ impl Request {
     pub fn renamed(&self, rename: impl Fn(&str) -> String) -> Self {
         Self {
             fps: self.fps,
-            contacts: self.contacts.iter().cloned().map(|mut c|{c.joint=rename(&c.joint);c}).collect(),
+            morphs: self.morphs.clone(),
+            contacts: self
+                .contacts
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    c.joint = rename(&c.joint);
+                    c
+                })
+                .collect(),
             joints: self.joints.iter().map(|j| rename(j)).collect(),
             relative_to: self.relative_to.as_deref().map(&rename),
             transforms: self.transforms,
@@ -59,6 +71,12 @@ pub struct Range {
     min: Vec3,
     max: Vec3,
     pub range: Vec3,
+}
+
+#[derive(Serialize)]
+pub struct WeightRange {
+    min: f32,
+    max: f32,
 }
 
 #[derive(Default)]
@@ -118,9 +136,11 @@ pub struct Measurement {
     relative_to: Option<String>,
     joint_order: Vec<String>,
     pub positions: BTreeMap<String, Range>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    morph_weight_ranges: BTreeMap<String, BTreeMap<String, WeightRange>>,
     crossings: Vec<Value>,
-    #[serde(skip_serializing_if="BTreeMap::is_empty")]
-    contacts: BTreeMap<String,Vec<crate::solve::Interval>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    contacts: BTreeMap<String, Vec<crate::solve::Interval>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frames: Option<Vec<Value>>,
 }
@@ -139,8 +159,8 @@ fn pose(a: &Asset, clip: &str, time: f32, relative: Option<usize>) -> Result<(Ve
 
 #[derive(Default, Serialize)]
 pub struct Peak {
-    angle_degrees:f32,
-    angle_seconds:f32,
+    angle_degrees: f32,
+    angle_seconds: f32,
     distance_m: f32,
     seconds: f32,
 }
@@ -190,11 +210,20 @@ pub fn peak_differences(
             if !distance.is_finite() {
                 return Err(format!("nonfinite joint difference at {time}s"));
             }
-            let lq=(l*left[*i]).to_scale_rotation_translation().1.normalize();
-            let rq=(r*right[*j]).to_scale_rotation_translation().1.normalize();
-            let angle=crate::animation::rotation_distance(lq, rq).to_degrees();
-            if angle>peak.angle_degrees {peak.angle_degrees=angle;peak.angle_seconds=time;}
-            if distance > peak.distance_m {peak.distance_m=distance;peak.seconds=time;}
+            let lq = (l * left[*i]).to_scale_rotation_translation().1.normalize();
+            let rq = (r * right[*j])
+                .to_scale_rotation_translation()
+                .1
+                .normalize();
+            let angle = crate::animation::rotation_distance(lq, rq).to_degrees();
+            if angle > peak.angle_degrees {
+                peak.angle_degrees = angle;
+                peak.angle_seconds = time;
+            }
+            if distance > peak.distance_m {
+                peak.distance_m = distance;
+                peak.seconds = time;
+            }
         }
     }
     Ok(peaks
@@ -208,20 +237,52 @@ pub fn sample(
     request: &Request,
     include_frames: bool,
 ) -> Result<Measurement> {
-    let end = animation::duration(
-        a.clips
-            .get(clip)
-            .ok_or_else(|| format!("unknown clip '{clip}'"))?,
-    );
+    let end = animation::clip_duration(a, clip)?;
     let intervals = frame_count(end, request.fps)?;
     let count = if end == 0. { 1 } else { intervals + 1 };
-    if request.joints.is_empty()
-        || request.joints.iter().collect::<BTreeSet<_>>().len() != request.joints.len()
-    {
-        return Err("specify one or more distinct joint names".into());
+    let mut selection = request.morphs.clone();
+    if request.joints.is_empty() && selection.is_empty() {
+        if let Some(tracks) = a.morph_tracks.get(clip) {
+            selection.extend(
+                tracks
+                    .iter()
+                    .map(|(mesh, track)| (mesh.clone(), track.targets.clone())),
+            );
+        }
     }
-    if include_frames && u64::from(count) * request.joints.len() as u64 > 1_000_000 {
-        return Err("batch exceeds one million joint samples; reduce the rate or selection".into());
+    if request.joints.iter().collect::<BTreeSet<_>>().len() != request.joints.len()
+        || (request.joints.is_empty() && selection.is_empty())
+    {
+        return Err("specify distinct joints or morph targets to sample".into());
+    }
+    let mut morph_weight_ranges = BTreeMap::new();
+    for (mesh_name, targets) in selection {
+        let mesh = crate::mesh(a, &mesh_name)?;
+        if targets.is_empty() || targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
+            return Err(format!("specify distinct morph targets for '{mesh_name}'"));
+        }
+        let mut ranges = BTreeMap::new();
+        for name in targets {
+            if !mesh.morphs.contains_key(&name) {
+                return Err(format!("unknown morph '{name}' on '{mesh_name}'"));
+            }
+            ranges.insert(
+                name,
+                WeightRange {
+                    min: f32::INFINITY,
+                    max: f32::NEG_INFINITY,
+                },
+            );
+        }
+        morph_weight_ranges.insert(mesh_name, ranges);
+    }
+    let selected = request.joints.len()
+        + morph_weight_ranges
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>();
+    if include_frames && u64::from(count) * selected as u64 > 1_000_000 {
+        return Err("batch exceeds one million samples; reduce the rate or selection".into());
     }
     let joints = request
         .joints
@@ -278,12 +339,33 @@ pub fn sample(
             }
             state.push(t, delta[pair.axis.index()]);
         }
+        let mut frame_weights = BTreeMap::new();
+        for (mesh, ranges) in &mut morph_weight_ranges {
+            let values = animation::sample_weights(a, mesh, clip, t, false)?;
+            let mut selected = BTreeMap::new();
+            for (target, range) in ranges {
+                let value = values[target];
+                range.min = range.min.min(value);
+                range.max = range.max.max(value);
+                if include_frames {
+                    selected.insert(target, value);
+                }
+            }
+            if include_frames {
+                frame_weights.insert(mesh, selected);
+            }
+        }
         if let Some(frames) = &mut frames {
             let mut row = json!({"seconds":t,"positions":positions});
+            if !frame_weights.is_empty() {
+                row["morph_weights"] = json!(frame_weights);
+            }
             if request.transforms {
                 row["matrices"] = json!(matrices);
             }
-            if !a.sockets.is_empty() { row["sockets"]=json!(crate::attributes::socket_matrices(a,&m,basis)?); }
+            if !a.sockets.is_empty() {
+                row["sockets"] = json!(crate::attributes::socket_matrices(a, &m, basis)?);
+            }
             frames.push(row);
         }
     }
@@ -303,7 +385,16 @@ pub fn sample(
         .map(|((_, _, state), pair)| state.finish(pair, a.looping.contains(clip), end))
         .collect();
     Ok(Measurement {
-        contacts: request.contacts.iter().map(|c| Ok((c.joint.clone(),crate::solve::contacts(a,clip,c,request.fps)?))).collect::<Result<_>>()?,
+        contacts: request
+            .contacts
+            .iter()
+            .map(|c| {
+                Ok((
+                    c.joint.clone(),
+                    crate::solve::contacts(a, clip, c, request.fps)?,
+                ))
+            })
+            .collect::<Result<_>>()?,
         clip: clip.into(),
         duration_seconds: end,
         fps: request.fps,
@@ -313,6 +404,7 @@ pub fn sample(
         relative_to: request.relative_to.clone(),
         joint_order: request.joints.clone(),
         positions,
+        morph_weight_ranges,
         crossings,
         frames,
     })

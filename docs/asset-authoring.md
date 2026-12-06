@@ -250,3 +250,30 @@ Armor is placed on a rigged body and never reshaped; each worn slot hides the bo
 ## Asset checks, animation solving and texture transfer
 
 The CLI and MCP share the same signatures, scoped files and ordered jobs. See [lint and structural diff](asset-analysis.md), [baked animation operations](asset-motion.md) and [texture baking, channel tools and atlas](asset-textures.md). Run `jolteon version` to identify the build. Native command reports include that identity under `tool`.
+
+### Keyframed facial expressions
+
+One clip can drive a mesh's morph targets alongside its joint animation. To author a blink and a mouth opening, run `asset edit face.jasset Face performance.json performance.jasset` with this job. Replace the mesh and target names with those reported by `asset inspect`.
+
+```json
+[
+  {
+    "op": "set_morph_curve",
+    "clip": "Greeting",
+    "curve": {
+      "targets": ["Blink", "MouthOpen"],
+      "interpolation": "LINEAR",
+      "keys": [
+        {"time": 0, "value": [0, 0]},
+        {"time": 0.1, "value": [1, 0.2]},
+        {"time": 0.2, "value": [0, 0.6]},
+        {"time": 0.5, "value": [0, 0]}
+      ]
+    }
+  }
+]
+```
+
+Times are seconds. Values follow the order in `targets`. Each mesh has one weight curve per clip, and setting it replaces the previous curve on that mesh. Unlisted targets keep their defaults. `STEP` holds a key until the next key, `LINEAR` interpolates between keys, and `CUBICSPLINE` uses matching `incoming` and `outgoing` derivative arrays in weight units per second. A facial-only clip needs no skeleton. Use `delete_morph_curve` with the clip name to remove the selected mesh's curve.
+
+Inspect authored keys with `asset clip performance.jasset Greeting --morphs`. Use `sample-surface` for per-frame weights and selected vertex positions, `playback` for an animated preview, and `sequence` to string clips together. An explicit preview weight overrides that target's animation. `export` writes a standard glTF weights channel in the GLB. Each command also runs through the MCP `asset` tool.

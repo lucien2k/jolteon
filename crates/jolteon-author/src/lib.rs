@@ -63,9 +63,9 @@ pub const USAGE: &str =
   playback SOURCE.jasset MESH CLIP FPS [VIEW SIZE] [--morphs JSON] [--attach JSON] OUT.png
   retarget SOURCE.jasset CLIP TARGET.jasset MAP.json NEW_CLIP FPS OUT.jasset
   Solving operations in edit jobs: ik, look_at, foot_lock, root_motion, mirror_clip, blend_clips, loop_fix, reduce_keys, time_warp
-  clip SOURCE.jasset NAME
+  clip SOURCE.jasset NAME [--morphs]
   edit SOURCE.jasset MESH OPERATIONS.json OUT.jasset
-    Morphs: set_morph, morph_from_mesh, transfer_morph, rename_morph, delete_morph, apply_morph
+    Morphs: set_morph_curve, delete_morph_curve, set_morph, morph_from_mesh, transfer_morph, rename_morph, delete_morph, apply_morph
     Sockets and vertex colors: socket, delete_socket, set_color, color_from, add_color_channel, remove_color_channel
     Geometry: select, primitive, weighted_normals, transform, mirror, weld, join, separate, flip, triangulate, recalculate_normals, bevel, bisect, fill_holes, solidify, smooth, shrinkwrap, boolean, remesh
     Curves: sweep, pipe, lathe, array, cable
@@ -144,7 +144,8 @@ fn skin_matrices(
         return Err("invalid pose time".into());
     }
     if mesh.weights.is_empty() {
-        return Err("unbound mesh".into());
+        animation::clip_duration(asset, clip)?;
+        return Ok(Vec::new());
     }
     let posed = world_matrices(&animation::sample_bones(asset, clip, time, wrap)?);
     let inv = if mesh.inverse_binds.is_empty() {
@@ -173,11 +174,15 @@ fn skinned_position(
 }
 fn posed(asset: &Asset, name: &str, clip: &str, time: f32, wrap: bool) -> Result<Asset> {
     let mut mesh = mesh(asset, name)?.clone();
+    let weights = animation::sample_weights(asset, name, clip, time, wrap)?;
+    attributes::deform(&mut mesh, &weights);
+    mesh.morphs.clear();
+    mesh.morph_defaults.clear();
     let matrices = skin_matrices(asset, &mesh, clip, time, wrap)?;
     for (p, w) in mesh.positions.iter_mut().zip(&mesh.weights) {
         *p = skinned_position(*p, w, &matrices);
     }
-    for face in mesh.faces.values_mut() {
+    for face in mesh.faces.values_mut().filter(|_| !matrices.is_empty()) {
         for (n, &v) in face.normals.iter_mut().zip(&face.vertices) {
             let deform = mesh.weights[v]
                 .iter()
@@ -204,6 +209,7 @@ fn posed(asset: &Asset, name: &str, clip: &str, time: f32, wrap: bool) -> Result
         meshes: vec![mesh],
         bones: vec![],
         clips: Default::default(),
+        morph_tracks: Default::default(),
         clip_extras: Default::default(),
         looping: Default::default(),
     })
@@ -332,7 +338,7 @@ pub fn run_scoped(
         }
         ["compare", src, mesh, before, after, options, out] => {
             let (eval,options)=attributes::Evaluation::from_options(&job(options)?,true)?;
-            let asset=eval.asset(input,src,mesh)?;
+            let asset=eval.animated_asset(input,src,mesh)?;
             let dir=folder(input,src)?;
             compare::compare(
                 [&asset, &asset],
@@ -346,7 +352,7 @@ pub fn run_scoped(
         }
         ["compare-assets", left, lm, lc, right, rm, rc, options, out] => {
             let (eval,options)=attributes::Evaluation::from_options(&job(options)?,true)?;
-            let assets = [eval.asset(input, left,lm)?, eval.asset(input, right,rm)?];
+            let assets = [eval.animated_asset(input, left,lm)?, eval.animated_asset(input, right,rm)?];
             let dirs = [folder(input, left)?, folder(input, right)?];
             compare::compare(
                 [&assets[0], &assets[1]],
@@ -371,7 +377,7 @@ pub fn run_scoped(
                     glb::export(&a, &folder(input, path)?, &mut warnings)
                 })
                 .transpose()?;
-            let a = eval.asset(input,src,mesh)?;
+            let a = eval.animated_asset(input,src,mesh)?;
             let dir = folder(input, src)?;
             jolteon_io::publish_with(output, Path::new(out), overwrite, |file| {
                 sequence::render(
@@ -389,7 +395,7 @@ pub fn run_scoped(
         }
         ["sample-surface", src, mesh, clip, request] => {
             let (eval,request)=attributes::Evaluation::from_options(&job(request)?,false)?;
-            surface::sample(&eval.asset(input,src,mesh)?, mesh, clip, request)?
+            surface::sample(&eval.animated_asset(input,src,mesh)?, mesh, clip, request)?
         }
         ["sample", src, clip, request] => {
             let options =
@@ -403,7 +409,7 @@ pub fn run_scoped(
         }
         ["playback", src, mesh, clip, fps, options @ .., out] => {
             let (eval,options)=attributes::Evaluation::flags(options,true)?;
-            let a=eval.asset(input,src,mesh)?;
+            let a=eval.animated_asset(input,src,mesh)?;
             let fps = number(fps)?;
             let (view, size) = match options.as_slice() {
                 [] => ("three-quarter", 256),
@@ -422,6 +428,11 @@ pub fn run_scoped(
             json!({"clip":clip,"frames":frames,"fps":fps,"looping":a.looping.contains(*clip)})
         }
         ["rig", src] => json!(source(input, src)?.bones),
+        ["clip", src, name, "--morphs"] => {
+            let a = source(input, src)?;
+            if !a.clips.contains_key(*name) { return Err("unknown clip".into()); }
+            json!(a.morph_tracks.get(*name).cloned().unwrap_or_default())
+        }
         ["clip", src, name] => json!(source(input, src)?
             .clips
             .get(*name)
@@ -521,7 +532,7 @@ pub fn run_scoped(
         ["pose", src, name, clip, time, flags @ .., out] => {
             let (eval,rest)=attributes::Evaluation::flags(flags,false)?;
             if !rest.is_empty(){return Err("unknown pose options".into());}
-            let a = posed(&eval.asset(input,src,name)?, name, clip, number(time)?, true)?;
+            let a = posed(&eval.animated_asset(input,src,name)?, name, clip, number(time)?, true)?;
             write(out, &glb::export(&a, &folder(input, src)?, &mut warnings)?)?;
             info(&a)
         }
@@ -703,8 +714,8 @@ pub fn run_scoped(
         }
         ["coverage", body, body_mesh, spec, out] => {
             let (eval,spec)=attributes::Evaluation::from_options::<wear::CoverageSpec>(&job(spec)?,true)?;
-            let mut pieces = spec.pieces.iter().map(|p| attributes::evaluated_piece(source(input,p)?,&eval.morphs)).collect::<Result<Vec<_>>>()?;
-            let mut subject=eval.asset(input,body,body_mesh)?;
+            let mut pieces = spec.pieces.iter().map(|p| attributes::animated_piece(source(input,p)?,&eval.morphs)).collect::<Result<Vec<_>>>()?;
+            let mut subject=eval.animated_asset(input,body,body_mesh)?;
             if !eval.attach.is_empty(){
                 let original=source(input,body)?;
                 let ids=&mesh(&original,body_mesh)?.faces;

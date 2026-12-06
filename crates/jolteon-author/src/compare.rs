@@ -199,6 +199,59 @@ impl Panels<'_> {
     }
 }
 
+fn morph_differences(
+    assets: [&Asset; 2],
+    meshes: [&str; 2],
+    clips: [&str; 2],
+    end: [f32; 2],
+    fps: u16,
+) -> Result<Option<Value>> {
+    let left = &crate::mesh(assets[0], meshes[0])?.morphs;
+    let right = &crate::mesh(assets[1], meshes[1])?.morphs;
+    if left.is_empty() && right.is_empty() {
+        return Ok(None);
+    }
+    let before_only: Vec<_> = left.keys().filter(|n| !right.contains_key(*n)).collect();
+    let after_only: Vec<_> = right.keys().filter(|n| !left.contains_key(*n)).collect();
+    let mut peaks: BTreeMap<_, _> = left
+        .keys()
+        .filter(|n| right.contains_key(*n))
+        .map(|n| (n, None))
+        .collect();
+    let duration = end[0].max(end[1]);
+    let count = if duration == 0. {
+        0
+    } else {
+        playback::frame_count(duration, fps)?
+    };
+    for frame in 0..=count {
+        let t = (frame as f32 / f32::from(fps)).min(duration);
+        let a = animation::sample_weights(assets[0], meshes[0], clips[0], t.min(end[0]), false)?;
+        let b = animation::sample_weights(assets[1], meshes[1], clips[1], t.min(end[1]), false)?;
+        for (&name, peak) in &mut peaks {
+            let (before, after) = (a[name], b[name]);
+            let delta = (after - before).abs();
+            if peak.as_ref().is_none_or(|&(best, _, _, _)| delta > best) {
+                *peak = Some((delta, t, before, after));
+            }
+        }
+    }
+    let differences: BTreeMap<_, _> = peaks
+        .into_iter()
+        .filter_map(|(n, p)| {
+            p.map(|(delta, t, a, b)| {
+                (
+                    n,
+                    json!({"absolute_difference":delta,"seconds":t,"before":a,"after":b}),
+                )
+            })
+        })
+        .collect();
+    Ok(Some(
+        json!({"before_only":before_only,"after_only":after_only,"fps":fps,"peak_sampled_difference":differences}),
+    ))
+}
+
 pub fn compare(
     assets: [&Asset; 2],
     meshes: [&str; 2],
@@ -214,13 +267,10 @@ pub fn compare(
         return Err("comparison output must end in .png or .mp4".into());
     }
     let preview = Preview::new(options.fps, &options.view, options.size)?;
-    let get_end = |a: &Asset, name: &str| {
-        a.clips
-            .get(name)
-            .map(|t| animation::duration(t))
-            .ok_or_else(|| format!("unknown clip '{name}'"))
-    };
-    let end = [get_end(assets[0], names[0])?, get_end(assets[1], names[1])?];
+    let end = [
+        animation::clip_duration(assets[0], names[0])?,
+        animation::clip_duration(assets[1], names[1])?,
+    ];
     let duration = end[0].max(end[1]);
     let intervals = playback::frame_count(duration, options.fps)?;
     let include_end = (0..2).any(|i| end[i] == duration && !assets[i].looping.contains(names[i]));
@@ -233,10 +283,17 @@ pub fn compare(
         animation::joint_index(assets[0], left)?;
         animation::joint_index(assets[1], right)?;
     }
-    let to_right = |n: &str| options.joint_map.get(n).cloned().unwrap_or_else(|| n.to_string());
+    let to_right = |n: &str| {
+        options
+            .joint_map
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| n.to_string())
+    };
     let explicit = options.measure.is_some();
     let left = options.measure.unwrap_or_else(|| measure::Request {
         contacts: vec![],
+        morphs: BTreeMap::new(),
         fps: options.fps,
         joints: assets[0]
             .bones
@@ -248,17 +305,28 @@ pub fn compare(
         transforms: false,
         crossings: vec![],
     });
-    let right = left.renamed(to_right);
+    let mut right = left.renamed(to_right);
+    if meshes[0] != meshes[1] {
+        if let Some(targets) = right.morphs.remove(meshes[0]) {
+            right.morphs.insert(meshes[1].into(), targets);
+        }
+    }
+    let morphs = morph_differences(assets, meshes, names, end, left.fps)?;
     let (mut before, mut after, mut delta, mut peak) =
         (Value::Null, Value::Null, BTreeMap::new(), BTreeMap::new());
     if left.joints.is_empty() && !explicit {
         // Different rigs with no common joint names can still be compared visually.
-        warnings.push(json!({"code":"no_shared_joints","hint":"add joint_map to OPTIONS to measure joints"}));
+        if assets.iter().any(|asset| !asset.bones.is_empty()) || morphs.is_none() {
+            warnings.push(json!({"code":"no_shared_joints","hint":"add joint_map to OPTIONS to measure joints"}));
+        }
     } else {
         let l = measure::sample(assets[0], names[0], &left, false)?;
         let r = measure::sample(assets[1], names[1], &right, false)?;
         for (name, other) in left.joints.iter().zip(&right.joints) {
-            delta.insert(name.clone(), r.positions[other].range - l.positions[name].range);
+            delta.insert(
+                name.clone(),
+                r.positions[other].range - l.positions[name].range,
+            );
         }
         peak = measure::peak_differences(assets, names, end, [&left, &right])?;
         (before, after) = (json!(l), json!(r));
@@ -306,6 +374,6 @@ pub fn compare(
     .map_err(|e| e.to_string())?;
     Ok(
         json!({"frames":total,"source_fps":options.fps,"half_speed":options.half_speed,"passes":options.passes,"labels":labels,"view":options.view,
-        "before":before,"after":after,"position_range_delta":delta,"peak_position_difference":peak}),
+        "before":before,"after":after,"morph_weight_comparison":morphs,"position_range_delta":delta,"peak_position_difference":peak}),
     )
 }

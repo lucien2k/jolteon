@@ -58,7 +58,7 @@ pub fn render(
     warnings: &mut Vec<Value>,
 ) -> Result<u32> {
     let fps = preview.fps;
-    let duration = animation::duration(a.clips.get(clip).ok_or("unknown clip")?);
+    let duration = animation::clip_duration(a, clip)?;
     let intervals = frame_count(duration, fps)?;
     let looping = a.looping.contains(clip);
     let count = intervals + u32::from(!looping && duration > 0.);
@@ -113,9 +113,9 @@ pub fn grow_bounds(
     bounds: &mut jolteon_ir::Aabb,
 ) -> Result<()> {
     let source = crate::mesh(a, mesh)?;
-    let mats = crate::skin_matrices(a, source, clip, time, wrap)?;
-    for (&p, w) in source.positions.iter().zip(&source.weights) {
-        let p = crate::skinned_position(p, w, &mats) - a.pivot;
+    let weights = animation::sample_weights(a, mesh, clip, time, wrap)?;
+    for point in crate::surface::positions_at(a, source, clip, time, wrap, &weights)? {
+        let p = point - a.pivot;
         bounds.grow_point(Vec3::new(p.x, -p.z, p.y));
     }
     Ok(())

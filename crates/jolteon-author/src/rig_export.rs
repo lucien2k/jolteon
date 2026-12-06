@@ -384,10 +384,8 @@ pub fn export(asset: &Asset, reference: &[u8], dir: &ResourceDir, name: &str) ->
             .ok_or("missing reference accessors")?
             .split_off(0),
     };
-    let skin_table = doc["skins"]
-        .as_array()
-        .ok_or("rig export requires a skinned mesh")?;
-    let mut skins = skin_table.clone();
+    let mut skins = doc["skins"].as_array().cloned().unwrap_or_default();
+    let mut morph_nodes = glb::MorphNodes::new();
     let mut revised_skins = BTreeSet::new();
     let mut instance_counts = BTreeMap::new();
     for n in doc["nodes"].as_array().unwrap() {
@@ -404,6 +402,14 @@ pub fn export(asset: &Asset, reference: &[u8], dir: &ResourceDir, name: &str) ->
             );
         }
         rewrite_targets(m, old, source, &mut doc, &mut buf)?;
+        if !m.morphs.is_empty() {
+            let names = if let Some(names) = doc["meshes"][source.mesh].pointer("/extras/targetNames") {
+                serde_json::from_value(names.clone()).map_err(|e| e.to_string())?
+            } else {
+                (0..m.morphs.len()).map(|i| format!("Target_{i}")).collect()
+            };
+            morph_nodes.insert(m.name.clone(), (source.node, names));
+        }
         if m.weights.is_empty() {
             continue;
         }
@@ -479,18 +485,24 @@ pub fn export(asset: &Asset, reference: &[u8], dir: &ResourceDir, name: &str) ->
             skins.push(skin);
         }
     }
-    if revised_skins.is_empty() {
-        return Err("rig export requires a skinned mesh".into());
+    if revised_skins.is_empty() && morph_nodes.is_empty() && original.meshes.iter().all(|m| m.morphs.is_empty()) {
+        return Err("rig export requires a skinned mesh or a mesh with morph targets".into());
     }
-    let animations = glb::animations(asset, &ids, &mut buf);
+    let animations = glb::animations(asset, &ids, &morph_nodes, &mut buf)?;
     if animations.is_empty() {
         doc.as_object_mut().unwrap().remove("animations");
     } else {
         doc["animations"] = json!(animations);
     }
-    doc["skins"] = json!(skins);
+    if !skins.is_empty() {
+        doc["skins"] = json!(skins);
+    }
     doc["bufferViews"] = Value::Array(buf.views);
     doc["accessors"] = Value::Array(buf.accessors);
     doc["buffers"][0]["byteLength"] = json!(buf.bytes.len());
     glb::encode(&doc, buf.bytes)
 }
+
+#[cfg(test)]
+#[path = "rig_export_morph_tests.rs"]
+mod morph_animation_tests;
