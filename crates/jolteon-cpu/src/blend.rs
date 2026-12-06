@@ -208,7 +208,7 @@ pub fn load_blend_with_images(scene: &mut Scene, raw_bytes: &[u8], alias: &str, 
                 }
                 Mat4 { cols }
             } else { Mat4::IDENTITY }
-        } else { Mat4::IDENTITY };
+        } else { file.world(blk, 0, &mut scene.warnings)? };
 
         if dna.field_offset(me_blk.sdna_nr, "attribute_storage").is_some() {
             if let Some(mesh) = file.mesh(me_blk, &ob_name, &materials)? {

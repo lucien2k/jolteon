@@ -1,6 +1,6 @@
 //! Read per-mesh attribute storage and material node inputs from their SDNA layouts.
 use super::{BBlock, SdnaCatalog};
-use jolteon_ir::{Material, Mesh, Scene, Texture2D, Vec2, Vec3};
+use jolteon_ir::{Mat4, Material, Mesh, Scene, Texture2D, Vec2, Vec3};
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct FileData<'a> {
@@ -278,6 +278,129 @@ impl<'a> FileData<'a> {
             slots.insert(mat.old_ptr, idx);
         }
         Ok(slots)
+    }
+    fn vector(&self, b: &BBlock<'a>, key: &str, default: Vec3) -> Vec3 {
+        let data = self.value(b, key);
+        if data.len() < 12 {
+            return default;
+        }
+        Vec3::new(
+            float(data, 0).unwrap(),
+            float(data, 4).unwrap(),
+            float(data, 8).unwrap(),
+        )
+    }
+    fn matrix(&self, b: &BBlock<'a>, key: &str) -> Option<Mat4> {
+        let values = self.value(b, key);
+        if values.len() != 64 {
+            return None;
+        }
+        let cols = std::array::from_fn(|c| {
+            std::array::from_fn(|r| float(values, 4 * (c * 4 + r)).unwrap())
+        });
+        (cols[3][3].abs() > 0.5).then_some(Mat4 { cols })
+    }
+    fn rotation(&self, b: &BBlock<'a>, mode: i16, delta: bool) -> Mat4 {
+        if mode == 0 {
+            let q = self.value(b, if delta { "dquat" } else { "quat" });
+            return Mat4::from_quat([4, 8, 12, 0].map(|i| float(q, i).unwrap_or(0.)));
+        }
+        if mode < 0 {
+            let axis = self
+                .vector(b, if delta { "drotAxis" } else { "rotAxis" }, Vec3::Y)
+                .normalize();
+            let angle = float(
+                self.value(b, if delta { "drotAngle" } else { "rotAngle" }),
+                0,
+            )
+            .unwrap_or(0.);
+            let (s, c) = (angle * 0.5).sin_cos();
+            return Mat4::from_quat([axis.x * s, axis.y * s, axis.z * s, c]);
+        }
+        let r = self.vector(b, if delta { "drot" } else { "rot" }, Vec3::ZERO);
+        let axes = [
+            Mat4::from_rotation_x(r.x),
+            Mat4::from_rotation_y(r.y),
+            Mat4::from_rotation_z(r.z),
+        ];
+        let order = match mode {
+            2 => [0, 2, 1],
+            3 => [1, 0, 2],
+            4 => [1, 2, 0],
+            5 => [2, 0, 1],
+            6 => [2, 1, 0],
+            _ => [0, 1, 2],
+        };
+        axes[order[2]] * axes[order[1]] * axes[order[0]]
+    }
+    pub fn world(
+        &self,
+        b: &BBlock<'a>,
+        depth: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<Mat4, String> {
+        if depth > 256 {
+            return Err("cycle or excessive depth in Blender object hierarchy".into());
+        }
+        let mode = i16::from_le_bytes(
+            self.value(b, "rotmode")
+                .get(..2)
+                .and_then(|a| a.try_into().ok())
+                .unwrap_or([1, 0]),
+        );
+        let loc = self.vector(b, "loc", Vec3::ZERO) + self.vector(b, "dloc", Vec3::ZERO);
+        let scale =
+            self.vector(b, "size", Vec3::splat(1.)) * self.vector(b, "dscale", Vec3::splat(1.));
+        let local = Mat4::from_translation(loc)
+            * self.rotation(b, mode, true)
+            * self.rotation(b, mode, false)
+            * Mat4::from_scale(scale);
+        if self.follow(b, "constraints").is_some() {
+            warnings.push(format!(
+                "object {}: preview uses stored transform without constraint evaluation",
+                self.name(b)
+            ));
+        }
+        let Some(parent) = self.follow(b, "parent") else {
+            return Ok(local);
+        };
+        let mut parent_world = self.world(parent, depth + 1, warnings)?;
+        let partype = i16::from_le_bytes(
+            self.value(b, "partype")
+                .get(..2)
+                .and_then(|a| a.try_into().ok())
+                .unwrap_or([0; 2]),
+        ) & 15;
+        if partype == 7 {
+            let name = string(self.value(b, "parsubstr"));
+            let channel = self.follow(parent, "pose").and_then(|pose| {
+                self.list(pose, "chanbase")
+                    .into_iter()
+                    .find(|b| string(self.value(b, "name")) == name)
+            });
+            if let Some((channel, mut bone_matrix)) =
+                channel.and_then(|c| self.matrix(c, "pose_mat").map(|m| (c, m)))
+            {
+                let head = self.vector(channel, "pose_head", Vec3::ZERO);
+                let tail = self.vector(channel, "pose_tail", head);
+                let offset = tail - head;
+                bone_matrix.cols[3][0] += offset.x;
+                bone_matrix.cols[3][1] += offset.y;
+                bone_matrix.cols[3][2] += offset.z;
+                parent_world = parent_world * bone_matrix;
+            } else {
+                warnings.push(format!(
+                    "object {}: saved bone-parent pose unavailable",
+                    self.name(b)
+                ));
+            }
+        } else if partype != 0 && partype != 4 {
+            warnings.push(format!(
+                "object {}: approximated non-object parent type {partype}",
+                self.name(b)
+            ));
+        }
+        Ok(parent_world * self.matrix(b, "parentinv").unwrap_or(Mat4::IDENTITY) * local)
     }
     pub fn mesh(
         &self,

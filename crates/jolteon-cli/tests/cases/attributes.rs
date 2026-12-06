@@ -72,3 +72,42 @@ fn morph_color_socket_roundtrip_and_edge_interpolation() {
     assert!(b["meshes"][0].get("morphs").is_none());
     assert!(b.get("sockets").is_none());
 }
+
+#[test]
+fn import_repairs_only_zero_length_corner_normals() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let points = [[0_f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    let normals = [[1_f32, 0., 0.], [0., 0., 0.], [0., 1., 0.]];
+    let bytes: Vec<_> = points
+        .into_iter()
+        .chain(normals)
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    fs::write(dir.join("triangle.bin"), bytes).unwrap();
+    write(
+        dir,
+        "triangle.gltf",
+        json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}],
+            "buffers":[{"uri":"triangle.bin","byteLength":72}],
+            "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                         {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}]
+        }),
+    );
+    let report = ok(dir, &["import", "triangle.gltf", "result.jasset"]);
+    assert!(report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "invalid_corner_normals_replaced" && w["count"] == 1));
+    let asset: Value =
+        serde_json::from_slice(&fs::read(dir.join("result.jasset")).unwrap()).unwrap();
+    assert_eq!(
+        asset["meshes"][0]["faces"]["p0_f0"]["normals"],
+        json!([[1., 0., 0.], [0., 0., 1.], [0., 1., 0.]])
+    );
+}

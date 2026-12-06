@@ -586,6 +586,7 @@ pub(crate) fn import_mapped(
                 }
             };
             let mut dropped = 0;
+            let mut repaired_corner_normals = 0;
             let mut corners = Vec::new();
             for (i, t) in indices.as_chunks::<3>().0.iter().enumerate() {
                 let mut ix = [t[0] as usize, t[1] as usize, t[2] as usize];
@@ -610,7 +611,15 @@ pub(crate) fn import_mapped(
                     normals: if normals.is_empty() {
                         vec![]
                     } else {
-                        ix.map(|i| normals[i]).to_vec()
+                        let mut ns = ix.map(|i| normals[i]);
+                        let fallback = (b-a).cross(c-a).normalize_or_zero();
+                        for n in &mut ns {
+                            if *n == Vec3::ZERO {
+                                *n = fallback;
+                                repaired_corner_normals += 1;
+                            }
+                        }
+                        if ns.contains(&Vec3::ZERO) { vec![] } else { ns.to_vec() }
                     },
                 };
                 let id = format!("p{}_f{i}", prim.index());
@@ -626,6 +635,10 @@ pub(crate) fn import_mapped(
             if mapping.is_some() {
                 raw_vertices.push(local);
                 raw_corners.push(corners);
+            }
+            if repaired_corner_normals != 0 {
+                warnings.push(json!({"code":"invalid_corner_normals_replaced","mesh":mesh.name,
+                    "primitive":prim.index(),"count":repaired_corner_normals}));
             }
             if dropped > 0 {
                 warnings.push(
