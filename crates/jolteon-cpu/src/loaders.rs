@@ -1135,12 +1135,20 @@ pub fn load_obj(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usiz
     let mut raw_vt = Vec::<Vec2>::new();
     let mut mesh = Mesh { name: alias.into(), ..Mesh::default() };
 
+    let mut materials = BTreeMap::new();
+    let mut material = 0;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') { continue; }
         let mut it = line.split_whitespace();
         let Some(cmd) = it.next() else { continue };
         match cmd {
+            "usemtl" => {
+                let name = it.collect::<Vec<_>>().join(" ");
+                material = *materials.entry(name.clone()).or_insert_with(|| {
+                    scene.add_material(Material { name, ..Material::default() })
+                });
+            }
             "v" => {
                 let x: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
                 let y: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -1174,7 +1182,7 @@ pub fn load_obj(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usiz
                 }
                 for k in 1..face_verts.len().saturating_sub(1) {
                     mesh.indices.push([face_verts[0], face_verts[k], face_verts[k + 1]]);
-                    mesh.tri_materials.push(0);
+                    mesh.tri_materials.push(material);
                 }
             }
             _ => {}

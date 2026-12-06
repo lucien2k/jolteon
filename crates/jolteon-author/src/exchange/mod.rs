@@ -1,5 +1,6 @@
 mod binary_fbx;
 mod fbx_motion;
+mod obj_materials;
 use crate::model::*;
 use glam::{Vec2, Vec3};
 use jolteon_io::ResourceDir;
@@ -46,17 +47,26 @@ pub fn import(
             let mut scene = jolteon_ir::Scene::default();
             if extension.eq_ignore_ascii_case("obj") {
                 jolteon_cpu::loaders::load_obj(&mut scene, bytes, name)?;
-                if bytes
-                    .split(|&b| b == b'\n')
-                    .any(|l| l.starts_with(b"usemtl ") || l.starts_with(b"mtllib "))
-                {
-                    warnings.push(json!({"code":"dropped_obj_material_library"}));
-                }
             } else {
                 jolteon_cpu::loaders::load_stl(&mut scene, bytes, name)?;
             }
             let mut out = asset(name);
-            out.materials.push(material("Default".into()));
+            let mut slots = BTreeMap::new();
+            for &index in scene.meshes.iter().flat_map(|m| &m.tri_materials) {
+                if slots.contains_key(&index) {
+                    continue;
+                }
+                slots.insert(index, out.materials.len());
+                let name = if index == 0 {
+                    "Default"
+                } else {
+                    &scene.materials[index as usize].name
+                };
+                out.materials.push(material(name.into()));
+            }
+            if extension.eq_ignore_ascii_case("obj") {
+                obj_materials::read(&mut out, bytes, dir, warnings)?;
+            }
             for src in scene.meshes {
                 let mut m = Mesh {
                     name: src.name.clone(),
@@ -64,7 +74,10 @@ pub fn import(
                 };
                 let mut indices = BTreeMap::new();
                 for (i, t) in src.indices.iter().enumerate() {
-                    let mut f = Face::default();
+                    let mut f = Face {
+                        material: slots[&src.tri_materials[i]],
+                        ..Default::default()
+                    };
                     let mut uv = Vec::new();
                     for &ix in t {
                         let raw = ix as usize;
